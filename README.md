@@ -5,10 +5,11 @@
 [![reward](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600/Abkhas/tactics-fb2-entry/reward.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
 
 **Emberwatch Tactics**: an original turn-based tactics game in the browser, entry for make.fun's
-best turn-based tactics game bounty. Play an Emberwatch party (Warden, Ranger, Emberwright) on a
-14x9 grid across a four-mission campaign against five enemy archetypes (Raider, Archer, Brute,
-Ranger, Hexer). Initiative turn order, terrain with cover and height, a hit-chance ledger with
-damage and counter previews, and abilities from burn and mark to rally, guard and shove.
+best turn-based tactics game bounty. Draft a party from 14 classes (56 orders in all) and cross 24
+maps in 10 chapters, one boss at the end of each, on a bright isometric 14x9 board. Initiative turn
+order, terrain that blocks and slows, a hit-chance breakdown with damage and kill odds on every
+order, priced orders, a turn rail, boss telegraphs, and a victory ledger that counts the battle's
+exact numbers.
 
 ## Run it
 
@@ -21,14 +22,14 @@ To hand it in: `mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts` writes the 
 
 ## Controls
 
-Click a tile to move (the reachable tiles and the path light up). `1`-`3` pick an ability, or click
-its row in the panel; click a lit target to use it. `T` ends the turn, `Esc` deselects, `Space`
-confirms the mission intro and the result screens.
+Click a tile to move (the reachable tiles light up). `1`-`4` pick an order, or click its row in the
+panel; click a lit target to use it. `T` ends the turn, `Esc` cancels or goes back, `M` returns to
+the atlas.
 
 ## Screenshots
 
-`screenshots/` holds four renders of the game's own code (title, a battle with the movement range,
-the target-preview ledger, and a late-campaign frame); `shots.json` lists the `?shot=` URL of each.
+`screenshots/` holds four renders of the game's own code (a battle, the order preview, the campaign
+atlas with the camp draft, and the victory ledger); `shots.json` lists the `?shot=` URL of each.
 
 ## Layout
 

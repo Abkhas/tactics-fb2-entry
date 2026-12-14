@@ -1,424 +1,717 @@
-// The battle engine: one fight's whole state and rules, with no drawing and no browser in it.
-// It builds a battle from a mission, runs the turn order (initiative), and resolves every action:
-// moving along a path, using an ability (damage, heal, mark, burn, push, guard), counter-attacks,
-// burns at a unit's turn start, and the mission's goal and defeat conditions. The UI (ui.js)
-// reads the state and calls these functions; the AI (ai.js) plans with the same helpers.
+// The battle engine: the rules of a fight in one object. It builds a battle from a mission and
+// a drafted party, runs the action-point turn economy, resolves every skill kind, keeps the boss
+// telegraph and phase change, and records the exact ledger numbers. It knows nothing about
+// drawing or input: render.js paints it, ui.js drives it, ai.js decides enemy turns.
 
-import { COUNTER, CRIT, HIT } from './config.js';
-import { createBoard, distance, lineOfSight, neighbors, passable, pathTo, reachable, terrainAt, tileAt } from './board.js';
-import { chance, createRandom } from './random.js';
-import { ABILITIES, classOf } from './units.js';
-import { counterChance, damageOf, hitChance, isMelee, shoveDirection } from './combat.js';
+import { AP, CRIT, COUNTER, HIT } from './config.js';
+import { createRandom } from './random.js';
+import { ABILITY, TARGET, abilityOf, classOf, telegraphsOf } from './units.js';
+import { PARTY_SPOTS } from './missions.js';
 
-export const SIDE = { PLAYER: 'player', ENEMY: 'enemy' };
-export const PHASE = { INTRO: 'intro', PLAYER: 'player', ENEMY: 'enemy', WON: 'won', LOST: 'lost' };
+const BLOCKED = new Set(['#', 'w']);
 
-let nextUnitId = 1;
+/** Terrain a position stands on, or '.' off the board. */
+export function terrainAt(battle, x, y) {
+  if (x < 0 || y < 0 || x >= battle.cols || y >= battle.rows) return '#';
+  return battle.terrain[y][x];
+}
 
-/** A battle unit from a class id, at a tile, on a side. */
-function makeUnit(classId, x, y, side) {
-  const template = classOf(classId);
-  return {
-    id: nextUnitId++,
+/** True when a tile can be walked on and is not occupied by a living unit. */
+export function isFree(battle, x, y, ignoreId = null) {
+  if (BLOCKED.has(terrainAt(battle, x, y))) return false;
+  return !battle.units.some((u) => !u.dead && u.id !== ignoreId && u.x === x && u.y === y);
+}
+
+/** The living unit on a tile, or null. */
+export function unitAt(battle, x, y) {
+  return battle.units.find((u) => !u.dead && u.x === x && u.y === y) ?? null;
+}
+
+/** Chebyshev distance, the board's metric: every step is one tile in any direction. */
+export function distance(a, b) {
+  return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+
+/** A unit's display name, unique inside its battle ("Hexer 2" for a second one). */
+function uniqueName(units, base) {
+  const same = units.filter((u) => u.name === base || u.name.startsWith(`${base} `)).length;
+  return same === 0 ? base : `${base} ${same + 1}`;
+}
+
+/** Build a unit from a class id: stats from the roster, then the battle's own state. */
+function makeUnit(battle, classId, side, x, y, index) {
+  const cls = classOf(classId);
+  const name = uniqueName(battle.units, side === 'player' ? cls.name : cls.name);
+  const unit = {
+    id: `u${battle.nextId++}`,
     classId,
-    name: template.name,
+    className: cls.name,
+    name,
     side,
+    boss: cls.boss === true,
+    title: cls.title ?? '',
     x,
     y,
-    hp: template.hp,
-    maxHp: template.hp,
-    armor: template.armor,
-    atk: template.atk,
-    move: template.move,
-    init: template.init,
-    abilities: template.abilities,
-    moved: false,
-    acted: false,
-    guarding: false,
-    rally: 0,
-    rallyTurns: 0,
-    marked: 0,
-    burn: 0,
-    burnTurns: 0,
-    flanked: false,
-    extraMove: 0,
+    hp: cls.hp,
+    maxHp: cls.hp,
+    atk: cls.atk,
+    armor: cls.armor,
+    move: cls.move,
+    init: cls.init + index * 0.01,
+    ap: AP.perTurn,
+    maxAp: cls.boss ? AP.boss : AP.perTurn,
+    abilities: cls.abilities,
+    telegraphs: telegraphsOf(classId),
+    statuses: {},
+    hasMoved: false,
+    moveBonus: 0,
+    aimBonus: 0,
+    intent: null,
+    patternStep: 0,
+    enraged: false,
+    dead: false,
   };
+  return unit;
 }
 
 /**
- * Build a battle from a mission: its board, the party, the enemies, the turn order (every unit
- * by initiative, highest first, ties by id), and the mission's goal. The order is a list of ids;
- * `queue` is the rest of the round after the current unit.
+ * Build a battle for a mission from a drafted party (class ids, one per slot) and a seed.
+ * The enemy roster comes from the mission; the seed makes every roll repeatable.
  */
-export function createBattle(mission, seed) {
-  const board = createBoard(mission.cols, mission.rows, mission.terrain);
-  const units = [];
-  for (const spot of mission.party) units.push(makeUnit(spot.classId, spot.x, spot.y, SIDE.PLAYER));
-  for (const spot of mission.enemies) units.push(makeUnit(spot.classId, spot.x, spot.y, SIDE.ENEMY));
-  const order = [...units].sort((a, b) => b.init - a.init || a.id - b.id).map((u) => u.id);
-  return {
+export function createBattle(mission, partyIds, seed = 7) {
+  const battle = {
     mission,
-    board,
-    units,
-    order,
-    queue: order.slice(1),
-    activeId: order[0],
+    cols: mission.cols,
+    rows: mission.rows,
+    terrain: [...mission.terrain],
+    units: [],
+    nextId: 0,
     round: 1,
-    phase: PHASE.INTRO,
-    random: createRandom(seed ?? 1),
+    turnOrder: [],
+    turnIndex: 0,
+    activeId: null,
+    phase: 'player',
+    random: createRandom(seed + mission.chapter * 977),
+    floating: [],
     log: [],
-    result: null,
-    pending: null,
-    turnCount: 0,
+    outcome: null,
+    goal: mission.goal,
+    turnLimit: mission.turnLimit,
+    seed,
+    ledger: {
+      rounds: 0,
+      kills: 0,
+      dmgDealt: 0,
+      dmgTaken: 0,
+      hits: 0,
+      misses: 0,
+      crits: 0,
+      heals: 0,
+      apSpent: 0,
+      counters: 0,
+      partyStart: partyIds.length,
+      partyEnd: partyIds.length,
+      enemiesStart: mission.enemies.length,
+      enemiesEnd: mission.enemies.length,
+    },
   };
-}
-
-export function unitById(battle, id) {
-  return battle.units.find((u) => u.id === id) ?? null;
-}
-
-export function activeUnit(battle) {
-  return unitById(battle, battle.activeId);
-}
-
-export function alive(battle) {
-  return battle.units.filter((u) => u.hp > 0);
-}
-
-export function unitsOf(battle, side) {
-  return alive(battle).filter((u) => u.side === side);
-}
-
-export function isOver(battle) {
-  return battle.phase === PHASE.WON || battle.phase === PHASE.LOST;
-}
-
-/** Whether the tile is free for a unit to stand on: passable and no living unit there. */
-export function freeTile(battle, x, y, ignoreId) {
-  if (!passable(battle.board, x, y)) return false;
-  return !alive(battle).some((u) => u.id !== ignoreId && u.x === x && u.y === y);
-}
-
-/** The tiles a unit can reach this turn: its move plus any free extra movement, minus what it spent. */
-export function moveBudget(unit) {
-  return unit.moved ? 0 : unit.move + unit.extraMove;
-}
-
-export function reachableFor(battle, unit) {
-  if (moveBudget(unit) <= 0) return new Map();
-  return reachable(battle.board, unit.x, unit.y, moveBudget(unit), (x, y) => !freeTile(battle, x, y, unit.id));
-}
-
-/** The path a unit would take to a tile, or null when it is not reachable. */
-export function pathFor(battle, unit, x, y) {
-  const reached = reachableFor(battle, unit);
-  const key = `${x},${y}`;
-  if (!reached.has(key)) return null;
-  return pathTo(reached, key);
-}
-
-/** Every enemy tile an ability could hit from where `unit` stands, as a Set of "x,y". */
-export function abilityTargets(battle, unit, abilityId) {
-  const ability = ABILITIES[abilityId];
-  const out = new Set();
-  if (ability === undefined) return out;
-  for (const other of alive(battle)) {
-    if (ability.target === 'enemy' && other.side === unit.side) continue;
-    if (ability.target === 'ally' && other.side !== unit.side) continue;
-    if (ability.target === 'self' && other.id !== unit.id) continue;
-    if (distance(unit.x, unit.y, other.x, other.y) > ability.range) continue;
-    if (ability.kind === 'strike' || ability.kind === 'bolt' || ability.kind === 'pierce') {
-      if (!lineOfSight(battle.board, unit.x, unit.y, other.x, other.y)) continue;
+  partyIds.forEach((classId, i) => {
+    const spot = PARTY_SPOTS[i] ?? PARTY_SPOTS[PARTY_SPOTS.length - 1];
+    battle.units.push(makeUnit(battle, classId, 'player', spot.x, spot.y, i));
+  });
+  mission.enemies.forEach((e, i) => {
+    const unit = makeUnit(battle, e.classId, 'enemy', e.x, e.y, i);
+    if (e.classId === mission.boss) {
+      unit.name = mission.bossName ?? unit.name;
+      unit.intent = null;
     }
-    out.add(`${other.x},${other.y}`);
+    battle.units.push(unit);
+  });
+  battle.ledger.enemiesStart = battle.units.filter((u) => u.side === 'enemy').length;
+  startRound(battle);
+  return battle;
+}
+
+/** Sort this round's living units by initiative and make the first one active. */
+export function startRound(battle) {
+  const alive = battle.units.filter((u) => !u.dead);
+  battle.turnOrder = [...alive].sort((a, b) => {
+    if (b.init !== a.init) return b.init - a.init;
+    if (a.side !== b.side) return a.side === 'player' ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+  battle.turnIndex = 0;
+  battle.ledger.rounds = battle.round;
+  // Every living boss names its next order now, so the telegraph shows during the whole round
+  // before it acts.
+  for (const u of alive) {
+    if (u.boss) pickIntent(battle, u);
+  }
+  beginTurn(battle, battle.turnOrder[0]);
+}
+
+/** Start a unit's turn: AP refresh, burn tick, statuses count down at their owner's turn start. */
+export function beginTurn(battle, unit) {
+  if (!unit || unit.dead) {
+    nextTurn(battle);
+    return;
+  }
+  battle.activeId = unit.id;
+  battle.phase = unit.side === 'player' ? 'player' : 'enemy';
+  unit.ap = unit.maxAp;
+  unit.hasMoved = false;
+  unit.moveBonus = 0;
+  unit.aimBonus = 0;
+  applyTurnStart(battle, unit);
+  if (unit.dead) nextTurn(battle);
+}
+
+/** Burn damage and status decay at the start of a unit's turn. */
+function applyTurnStart(battle, unit) {
+  const s = unit.statuses;
+  if (s.burn) {
+    damageUnit(battle, unit, s.burn.amount, null, { source: 'burn' });
+    s.burn.turns -= 1;
+    if (s.burn.turns <= 0) delete s.burn;
+  }
+  if (s.braced) delete s.braced; // brace covers until your next turn
+  for (const key of ['rally', 'mark', 'evade', 'wither', 'snare']) {
+    if (s[key]) {
+      s[key].turns -= 1;
+      if (s[key].turns <= 0) delete s[key];
+    }
+  }
+}
+
+/** The active unit's turn is over: advance the order, or start the next round. */
+export function nextTurn(battle) {
+  if (battle.phase === 'over') return;
+  const active = activeUnitOf(battle);
+  if (active) active.intent = active.boss ? active.intent : null;
+  battle.turnIndex += 1;
+  while (battle.turnIndex < battle.turnOrder.length && battle.turnOrder[battle.turnIndex].dead) {
+    battle.turnIndex += 1;
+  }
+  if (battle.turnIndex >= battle.turnOrder.length) {
+    battle.round += 1;
+    if (battle.goal === 'hold' && battle.round > battle.turnLimit) {
+      finish(battle, true);
+      return;
+    }
+    if (battle.round > battle.turnLimit + 4) {
+      finish(battle, false);
+      return;
+    }
+    startRound(battle);
+    return;
+  }
+  beginTurn(battle, battle.turnOrder[battle.turnIndex]);
+}
+
+/** The unit whose turn it is, if any. */
+export function activeUnitOf(battle) {
+  return battle.units.find((u) => u.id === battle.activeId && !u.dead) ?? null;
+}
+
+/** End the active unit's turn early. */
+export function endTurn(battle) {
+  const unit = activeUnitOf(battle);
+  if (!unit || battle.phase === 'over') return;
+  unit.ap = 0;
+  nextTurn(battle);
+}
+
+/** Movement destinations: every free tile reachable within the unit's movement. */
+export function moveTiles(battle, unit) {
+  if (unit.statuses?.snare) return new Set();
+  const reach = unit.move + unit.moveBonus;
+  const seen = new Map([[`${unit.x},${unit.y}`, 0]]);
+  const out = new Set();
+  const queue = [{ x: unit.x, y: unit.y, cost: 0 }];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (cur.cost >= reach) continue;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = cur.x + dx;
+      const ny = cur.y + dy;
+      const key = `${nx},${ny}`;
+      if (seen.has(key)) continue;
+      if (BLOCKED.has(terrainAt(battle, nx, ny))) continue;
+      if (!isFree(battle, nx, ny, unit.id)) continue;
+      seen.set(key, cur.cost + 1);
+      out.add(key);
+      queue.push({ x: nx, y: ny, cost: cur.cost + 1 });
+    }
   }
   return out;
 }
 
-/** The ability a unit's attack would be: its first damaging one, for the plain Attack command. */
-export function basicAttack(unit) {
-  for (const id of unit.abilities) {
-    const ability = ABILITIES[id];
-    if (ability.kind === 'strike' || ability.kind === 'bolt' || ability.kind === 'pierce') return id;
-  }
-  return unit.abilities[0];
-}
-
-function logLine(battle, text, tone) {
-  battle.log.push({ text, tone: tone ?? 'plain', round: battle.round });
-  if (battle.log.length > 60) battle.log.shift();
-}
-
-/** What a hit would do, without doing it: for the preview. */
-export function previewAttack(battle, attacker, defender, abilityId) {
-  const ability = ABILITIES[abilityId];
-  const hit = hitChance(battle.board, attacker, defender, ability, ability);
-  const crit = CRIT.chance;
-  const damage = damageOf(attacker, defender, ability);
-  const counter = counterChance(attacker, defender, ABILITIES[defender.abilities[0]]);
-  const counterDamage = counter > 0 ? damageOf(defender, attacker, ABILITIES[defender.abilities[0]]) : 0;
-  return { hit, crit, damage, counter, counterDamage };
-}
-
-/** True when the defender would be flanked: an enemy of it on the opposite side from the attacker. */
-function wouldFlank(battle, attacker, defender) {
-  const dx = Math.sign(attacker.x - defender.x);
-  const dy = Math.sign(attacker.y - defender.y);
-  const opposite = { x: defender.x - dx, y: defender.y - dy };
-  return alive(battle).some((u) => u.side !== defender.side && u.id !== attacker.id && u.x === opposite.x && u.y === opposite.y);
-}
-
-/**
- * Resolve one attack from attacker to defender with abilityId, returning the outcome
- * { hit, crit, damage, counter, counterDamage, killed }. Rolls hit, then crit, applies damage,
- * then the defender's melee counter-attack when it survives.
- */
-export function resolveAttack(battle, attacker, defender, abilityId) {
-  const ability = ABILITIES[abilityId];
-  const random = battle.random;
-  defender.flanked = wouldFlank(battle, attacker, defender);
-  const hit = hitChance(battle.board, attacker, defender, ability, ability);
-  const outcome = { hit: false, crit: false, damage: 0, counter: 0, counterDamage: 0, killed: false };
-  if (chance(random, hit)) {
-    outcome.hit = true;
-    const crit = chance(random, CRIT.chance);
-    outcome.crit = crit;
-    outcome.damage = damageOf(attacker, defender, ability, crit);
-    defender.hp = Math.max(0, defender.hp - outcome.damage);
-    outcome.killed = defender.hp === 0;
-  }
-  defender.flanked = false;
-  if (!outcome.killed && defender.hp > 0) {
-    const defenderAbility = ABILITIES[defender.abilities[0]];
-    const counter = counterChance(attacker, defender, defenderAbility);
-    if (counter > 0 && chance(random, counter)) {
-      outcome.counter = counter;
-      outcome.counterDamage = Math.max(1, Math.round(damageOf(defender, attacker, defenderAbility) * COUNTER.share));
-      attacker.hp = Math.max(0, attacker.hp - outcome.counterDamage);
-    }
-  }
-  return outcome;
-}
-
-/** The text of one attack's outcome, for the log. */
-export function attackLog(attacker, defender, abilityId, outcome) {
-  const ability = ABILITIES[abilityId];
-  const who = `${attacker.name} ${ability.kind === 'bolt' ? 'looses an arrow at' : ability.kind === 'pierce' ? 'pierces' : ability.kind === 'burn' ? 'lashes' : isMelee(ability) ? 'strikes' : 'shoots'} ${defender.name}`;
-  if (!outcome.hit) return `${who} and misses.`;
-  const crit = outcome.crit ? ' A crit!' : '';
-  const kill = outcome.killed ? ` ${defender.name} falls.` : '';
-  const counter = outcome.counterDamage > 0 ? ` ${defender.name} counters for ${outcome.counterDamage}.` : '';
-  return `${who} for ${outcome.damage}.${crit}${kill}${counter}`;
-}
-
-/** Apply an ability that is not a plain attack (heal, rally, mark, burn, shove, guard, step). */
-export function resolveSupport(battle, user, target, abilityId) {
-  const ability = ABILITIES[abilityId];
-  switch (ability.kind) {
-    case 'heal': {
-      const healed = Math.min(ability.power, target.maxHp - target.hp);
-      target.hp += healed;
-      logLine(battle, `${user.name} mends ${target.name} for ${healed}.`, 'good');
-      return { healed };
-    }
-    case 'rally': {
-      target.rally = ability.power;
-      target.rallyTurns = 2;
-      logLine(battle, `${user.name} rallies ${target.name}: +${ability.power} damage.`, 'good');
-      return { rallied: ability.power };
-    }
-    case 'mark': {
-      target.marked = 1;
-      logLine(battle, `${user.name} marks ${target.name}: +15 hit against it.`, 'good');
-      return { marked: true };
-    }
-    case 'burn': {
-      target.hp = Math.max(0, target.hp - ability.power);
-      target.burn = 3;
-      target.burnTurns = 2;
-      logLine(battle, `${user.name} sets ${target.name} burning (${ability.power}).`, 'good');
-      return { burned: ability.power, killed: target.hp === 0 };
-    }
-    case 'shove': {
-      const { dx, dy } = shoveDirection(user, target);
-      const tx = target.x + dx;
-      const ty = target.y + dy;
-      let pushed = false;
-      if (freeTile(battle, tx, ty, target.id)) {
-        target.x = tx;
-        target.y = ty;
-        pushed = true;
-      }
-      target.hp = Math.max(0, target.hp - ability.power);
-      logLine(battle, `${user.name} shoves ${target.name}${pushed ? ' back' : ''} for ${ability.power}.`, 'good');
-      return { pushed, damage: ability.power, killed: target.hp === 0 };
-    }
-    case 'guard': {
-      user.guarding = true;
-      logLine(battle, `${user.name} braces.`, 'plain');
-      return { guarding: true };
-    }
-    case 'step': {
-      user.extraMove += 2;
-      user.moved = false;
-      logLine(battle, `${user.name} slips 2 tiles further.`, 'plain');
-      return { extraMove: 2 };
-    }
-    default:
-      return {};
-  }
-}
-
-/** Move the active unit along a path if it can afford it. Returns true when it moved. */
-export function moveUnit(battle, unit, path) {
-  if (path === null || path.length < 2) return false;
-  const budget = moveBudget(unit);
-  let cost = 0;
-  for (let i = 1; i < path.length; i += 1) {
-    cost += terrainAt(battle.board, path[i][0], path[i][1]).cost;
-    if (!freeTile(battle, path[i][0], path[i][1], unit.id)) return false;
-  }
-  if (cost > budget) return false;
-  const [x, y] = path[path.length - 1];
+/** Move the active unit to a reachable tile for 1 AP (once a turn). */
+export function moveUnit(battle, unit, x, y) {
+  if (battle.phase === 'over' || unit.hasMoved || unit.ap < AP.move) return false;
+  if (!moveTiles(battle, unit).has(`${x},${y}`)) return false;
   unit.x = x;
   unit.y = y;
-  unit.moved = true;
-  unit.extraMove = Math.max(0, budget - cost);
+  unit.hasMoved = true;
+  unit.ap -= AP.move;
+  battle.ledger.apSpent += AP.move;
+  if (unit.ap <= 0) nextTurn(battle);
   return true;
 }
 
+/** Every tile a single-target ability could aim at (units included). */
+export function targetTiles(battle, unit, ability) {
+  const out = new Set();
+  if (ability.target === TARGET.SELF || ability.range === 0) return out;
+  for (const other of battle.units) {
+    if (other.dead || other.id === unit.id) continue;
+    const wantEnemy = ability.target === TARGET.ENEMY;
+    if (wantEnemy !== (other.side !== unit.side)) continue;
+    if (distance(unit, other) <= ability.range) out.add(`${other.x},${other.y}`);
+  }
+  return out;
+}
+
+/** True when the ability hits every unit in range and needs no target. */
+export function isAreaAbility(ability) {
+  return [ABILITY.SHOCK, ABILITY.BLOOM, ABILITY.RADIANCE, ABILITY.TAUNT].includes(ability.kind);
+}
+
+/** Terrain cover of a defender's tile, as a hit term. */
+function coverTerm(battle, target) {
+  const code = terrainAt(battle, target.x, target.y);
+  if (code === 'r') return { label: 'Ruins cover', value: HIT.ruins };
+  if (code === 'f') return { label: 'Forest cover', value: HIT.forest };
+  return null;
+}
+
+/** Whether any other ally of the attacker stands beside the target (a flank). */
+function isFlanked(battle, attacker, target) {
+  return battle.units.some(
+    (u) => !u.dead && u.id !== attacker.id && u.side === attacker.side && distance(u, target) === 1,
+  );
+}
+
 /**
- * Use an ability from the active unit at a target tile. Returns an outcome object for the UI
- * (its animation and feedback), or null when the action is not legal.
+ * The exact strike preview: the hit chance with every term that made it, the damage range, and
+ * the kill chance. This is the same math the resolution uses, so what the panel shows is what
+ * the dice see.
+ */
+export function previewAbility(battle, unit, abilityId, tx, ty) {
+  const ability = abilityOf(abilityId);
+  const target = unitAt(battle, tx, ty);
+  const terms = [];
+  if (!ability) return null;
+  if (ability.kind === ABILITY.HEAL || ability.kind === ABILITY.SANCTIFY || ability.kind === ABILITY.BLOOM) {
+    const heal = ability.power + Math.round(unit.atk / 3);
+    return {
+      abilityId,
+      kind: 'heal',
+      targetId: target?.id,
+      hit: 100,
+      base: 100,
+      terms: [],
+      dmgMin: heal,
+      dmgMax: heal,
+      kill: 0,
+      label: `+${heal} HP`,
+    };
+  }
+  if (!target) return null;
+  const dist = distance(unit, target);
+  // No preview for a target the order cannot reach or legally aim at.
+  if (ability.target === TARGET.ENEMY && target.side === unit.side) return null;
+  if (ability.target === TARGET.ALLY && target.side !== unit.side) return null;
+  if (dist > ability.range) return null;
+  const ranged = dist > 1;
+  const base = ranged ? HIT.baseRanged : HIT.baseMelee;
+  let hit = base;
+  terms.push({ label: ranged ? 'Ranged base' : 'Melee base', value: base });
+  const cover = coverTerm(battle, target);
+  if (cover) {
+    hit += cover.value;
+    terms.push(cover);
+  }
+  if (terrainAt(battle, target.x, target.y) === 'h') {
+    hit += HIT.hillTarget;
+    terms.push({ label: 'Target on hill', value: HIT.hillTarget });
+  }
+  if (terrainAt(battle, unit.x, unit.y) === 'h') {
+    hit += HIT.hillAttacker;
+    terms.push({ label: 'Attacker on hill', value: HIT.hillAttacker });
+  }
+  if (dist >= HIT.longShotAt) {
+    hit += HIT.longShot;
+    terms.push({ label: 'Long shot', value: HIT.longShot });
+  }
+  if (target.statuses?.mark) {
+    hit += HIT.marked;
+    terms.push({ label: 'Marked', value: HIT.marked });
+  }
+  if (isFlanked(battle, unit, target)) {
+    hit += HIT.flank;
+    terms.push({ label: 'Flanked', value: HIT.flank });
+  }
+  if (unit.aimBonus) {
+    hit += unit.aimBonus;
+    terms.push({ label: 'Aimed', value: unit.aimBonus });
+  }
+  if (target.statuses?.evade) {
+    hit -= target.statuses.evade.amount;
+    terms.push({ label: 'Target evading', value: -target.statuses.evade.amount });
+  }
+  hit = Math.max(HIT.min, Math.min(HIT.max, hit));
+
+  const power = ability.power ?? 0;
+  const rally = unit.statuses?.rally?.amount ?? 0;
+  const wither = unit.statuses?.wither?.amount ?? 0;
+  const raw = unit.atk + power + rally - wither - target.armor;
+  const dmgMin = Math.max(1, raw - 2);
+  const dmgMax = Math.max(1, raw + 2);
+  const critMin = Math.max(1, Math.floor(dmgMin * CRIT.mult));
+  const kill = killChance(hit, target.hp, dmgMin, dmgMax, critMin, Math.max(1, Math.floor(dmgMax * CRIT.mult)));
+  return {
+    abilityId,
+    kind: ability.kind === ABILITY.HEAL ? 'heal' : 'attack',
+    targetId: target.id,
+    hit,
+    base,
+    terms,
+    dmgMin,
+    dmgMax,
+    kill,
+    label: '',
+  };
+}
+
+/** Chance the hit lands and the damage roll (or a crit) takes the target down. */
+function killChance(hit, hp, min, max, critMin, critMax) {
+  const p = (hit / 100);
+  const range = max - min + 1;
+  const normal = hp <= min ? 1 : hp > max ? 0 : (max - hp + 1) / range;
+  const critRange = critMax - critMin + 1;
+  const crit = hp <= critMin ? 1 : hp > critMax ? 0 : (critMax - hp + 1) / critRange;
+  return Math.round(p * (normal * (1 - CRIT.chance / 100) + crit * (CRIT.chance / 100)) * 100);
+}
+
+/** A floating combat number on a tile. */
+function float(battle, x, y, label, color, size = 15) {
+  battle.floating.push({ x, y, text: label, color, t: 1, size });
+  // Keep only the newest few: older numbers would pile up on one tile.
+  if (battle.floating.length > 10) battle.floating.splice(0, battle.floating.length - 10);
+}
+
+/** Note something in the battle log. */
+function logEvent(battle, line) {
+  battle.log.push(line);
+}
+
+/** Apply damage to a unit, with brace and shield, and record it. */
+export function damageUnit(battle, unit, amount, source, opts = {}) {
+  let dmg = Math.max(0, Math.round(amount));
+  if (unit.statuses?.braced) dmg = Math.ceil(dmg / 2);
+  const shield = unit.statuses?.shield?.amount ?? 0;
+  if (shield > 0) {
+    const absorbed = Math.min(shield, dmg);
+    unit.statuses.shield.amount -= absorbed;
+    dmg -= absorbed;
+    if (unit.statuses.shield.amount <= 0) delete unit.statuses.shield;
+  }
+  unit.hp = Math.max(0, unit.hp - dmg);
+  if (opts.ledger !== false && source) {
+    if (source.side === 'player') battle.ledger.dmgDealt += dmg;
+    else battle.ledger.dmgTaken += dmg;
+  }
+  float(battle, unit.x, unit.y, `-${dmg}`, opts.color ?? (source?.side === 'player' ? PALETTE_HIT : PALETTE_KILL), opts.size ?? 15);
+  if (unit.hp <= 0 && !unit.dead) {
+    unit.dead = true;
+    unit.intent = null;
+    if (source?.side === 'player') battle.ledger.kills += 1;
+    logEvent(battle, `${unit.name} falls.`);
+    checkOutcome(battle);
+  } else if (opts.checkBoss !== false) {
+    checkBossPhase(battle, unit);
+  }
+  return dmg;
+}
+
+// The two damage colours, kept local so battle.js has no drawing dependency.
+const PALETTE_HIT = '#2e8b57';
+const PALETTE_KILL = '#b3282d';
+
+/** A boss at half health changes phase: angrier, and its telegraph switches to its big order. */
+function checkBossPhase(battle, unit) {
+  if (!unit.boss || unit.enraged || unit.dead) return;
+  if (unit.hp <= unit.maxHp / 2) {
+    unit.enraged = true;
+    unit.atk += 2;
+    logEvent(battle, `${unit.name} changes phase: the air goes heavy.`);
+    float(battle, unit.x, unit.y, 'ENRAGED', '#7a2a8a', 13);
+  }
+}
+
+/** Heal a unit, capped at its maximum, and record it. */
+function healUnit(battle, unit, amount) {
+  const healed = Math.min(unit.maxHp - unit.hp, Math.max(0, Math.round(amount)));
+  unit.hp += healed;
+  if (healed > 0) {
+    battle.ledger.heals += healed;
+    float(battle, unit.x, unit.y, `+${healed}`, PALETTE_HIT);
+  }
+  return healed;
+}
+
+/** Roll a hit against a previewed chance. */
+function rollsHit(battle, chance) {
+  return battle.random() * 100 < chance;
+}
+
+/** One attack from `unit` on `target` with `ability`: the roll, the damage, the crit, the counter. */
+function strike(battle, unit, ability, target, chance) {
+  const rally = unit.statuses?.rally?.amount ?? 0;
+  const wither = unit.statuses?.wither?.amount ?? 0;
+  const raw = unit.atk + (ability.power ?? 0) + rally - wither - target.armor;
+  if (rollsHit(battle, chance)) {
+    const variance = Math.floor(battle.random() * 5) - 2;
+    let dmg = Math.max(1, raw + variance);
+    const crit = battle.random() * 100 < CRIT.chance;
+    if (crit) {
+      dmg = Math.max(1, Math.floor(dmg * CRIT.mult));
+      battle.ledger.crits += 1;
+      float(battle, target.x, target.y, 'CRIT', '#d98324', 12);
+    }
+    battle.ledger.hits += 1;
+    const dealt = damageUnit(battle, target, dmg, unit, { color: crit ? '#d98324' : PALETTE_HIT, size: crit ? 19 : 15 });
+    // A surviving enemy with a melee weapon answers back.
+    if (!target.dead && target.side !== unit.side && distance(unit, target) <= 1) {
+      const counterAbility = target.abilities.map(abilityOf).find((a) => a && a.range === 1 && a.target === TARGET.ENEMY && a.kind === ABILITY.STRIKE);
+      if (counterAbility) {
+        const cdmg = Math.max(1, Math.floor(dealt * COUNTER.share) - unit.armor);
+        battle.ledger.counters += 1;
+        damageUnit(battle, unit, cdmg, target, { color: PALETTE_KILL, size: 12 });
+        float(battle, target.x, target.y, 'COUNTER', PALETTE_KILL, 10);
+      }
+    }
+  } else {
+    battle.ledger.misses += 1;
+    float(battle, target.x, target.y, 'MISS', '#8b8378', 14);
+  }
+}
+
+/** Push a unit one tile directly away from the source, when the tile is free. */
+function shoveAway(battle, source, target) {
+  const dx = Math.sign(target.x - source.x);
+  const dy = Math.sign(target.y - source.y);
+  const nx = target.x + dx;
+  const ny = target.y + dy;
+  if (isFree(battle, nx, ny, target.id)) {
+    target.x = nx;
+    target.y = ny;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Use an ability: pay its AP, apply every effect of its kind, and end the turn at 0 AP.
+ * Returns true when the order went off.
  */
 export function useAbility(battle, unit, abilityId, tx, ty) {
-  if (unit.acted || isOver(battle)) return null;
-  const ability = ABILITIES[abilityId];
-  if (ability === undefined) return null;
-  const target = alive(battle).find((u) => u.x === tx && u.y === ty) ?? null;
-  if (ability.target === 'self') {
-    if (target !== null && target.id !== unit.id) return null;
-  } else if (target === null) return null;
-  if (ability.target === 'enemy' && target.side === unit.side) return null;
-  if (ability.target === 'ally' && target.side !== unit.side) return null;
-  if (distance(unit.x, unit.y, tx, ty) > ability.range) return null;
-  if ((ability.kind === 'strike' || ability.kind === 'bolt' || ability.kind === 'pierce') && !lineOfSight(battle.board, unit.x, unit.y, tx, ty)) return null;
-  unit.acted = true;
-  unit.guarding = false;
-  let outcome = { abilityId, targetId: target === null ? unit.id : target.id };
-  if (ability.kind === 'strike' || ability.kind === 'bolt' || ability.kind === 'pierce') {
-    const attack = resolveAttack(battle, unit, target, abilityId);
-    outcome = { ...outcome, ...attack, kind: 'attack' };
-    logLine(battle, attackLog(unit, target, abilityId, attack), attack.hit ? 'hit' : 'miss');
-  } else {
-    outcome = { ...outcome, kind: 'support', ...resolveSupport(battle, unit, target ?? unit, abilityId) };
+  if (battle.phase === 'over') return false;
+  const ability = abilityOf(abilityId);
+  if (!ability || unit.ap < ability.cost) return false;
+  // An order without a tile aims at its own user for self and ally kinds (range 0).
+  const target = tx === null || tx === undefined ? (ability.target === TARGET.SELF || (ability.target === TARGET.ALLY && ability.range === 0) ? unit : null) : unitAt(battle, tx, ty);
+  const dist = target ? distance(unit, target) : 0;
+
+  // Validate the target of a single-target order.
+  if (!isAreaAbility(ability) && ability.target !== TARGET.SELF) {
+    if (!target) return false;
+    if (ability.target === TARGET.ENEMY && target.side === unit.side) return false;
+    if (ability.target === TARGET.ALLY && target.side !== unit.side) return false;
+    if (dist > ability.range) return false;
   }
-  checkEnd(battle);
-  return outcome;
+
+  const chance = target && !isAreaAbility(ability) && ability.target === TARGET.ENEMY ? previewAbility(battle, unit, abilityId, target.x, target.y).hit : 100;
+  let wentOff = true;
+  switch (ability.kind) {
+    case ABILITY.STRIKE:
+    case ABILITY.BOLT:
+    case ABILITY.PIERCE:
+      strike(battle, unit, ability, target, chance);
+      break;
+    case ABILITY.DRAIN: {
+      const before = battle.ledger.dmgDealt;
+      strike(battle, unit, ability, target, chance);
+      healUnit(battle, unit, Math.floor((battle.ledger.dmgDealt - before) / 2));
+      break;
+    }
+    case ABILITY.HEAL:
+      healUnit(battle, target, ability.power + Math.round(unit.atk / 3));
+      break;
+    case ABILITY.SANCTIFY:
+      healUnit(battle, target, ability.power + Math.round(unit.atk / 3));
+      delete target.statuses.burn;
+      delete target.statuses.mark;
+      break;
+    case ABILITY.RALLY:
+      target.statuses.rally = { turns: 3, amount: ability.power };
+      float(battle, target.x, target.y, `+${ability.power} ATK`, '#c8912f');
+      break;
+    case ABILITY.MARK:
+      target.statuses.mark = { turns: 2 };
+      float(battle, target.x, target.y, 'MARKED', '#8a4fbf');
+      break;
+    case ABILITY.SHOVE:
+      damageUnit(battle, target, ability.power + Math.round(unit.atk / 3) - target.armor, unit);
+      if (!target.dead && shoveAway(battle, unit, target)) float(battle, target.x, target.y, 'PUSHED', '#8b8378', 11);
+      break;
+    case ABILITY.BURN:
+      damageUnit(battle, target, ability.power + Math.round(unit.atk / 3) - target.armor, unit);
+      if (!target.dead) target.statuses.burn = { turns: 2, amount: Math.max(2, ability.power - 1) };
+      float(battle, target.x, target.y, 'BURNING', '#d9662f', 11);
+      break;
+    case ABILITY.SNARE:
+      target.statuses.snare = { turns: 2 };
+      float(battle, target.x, target.y, 'SNARED', '#7a5a3a', 11);
+      break;
+    case ABILITY.WITHER:
+      target.statuses.wither = { turns: 3, amount: ability.power };
+      float(battle, target.x, target.y, `-${ability.power} ATK`, '#6d4a7a', 11);
+      break;
+    case ABILITY.VEIL:
+      target.statuses.evade = { turns: 3, amount: ability.power };
+      float(battle, target.x, target.y, `+${ability.power} EVA`, '#1f7f8c', 11);
+      break;
+    case ABILITY.GUARD:
+      unit.statuses.braced = true;
+      float(battle, unit.x, unit.y, 'BRACED', '#3f74c9', 12);
+      break;
+    case ABILITY.STEP:
+      unit.moveBonus += 2;
+      unit.hasMoved = false;
+      float(battle, unit.x, unit.y, '+2 MOVE', '#c8912f', 11);
+      break;
+    case ABILITY.AIM:
+      unit.aimBonus = 15;
+      float(battle, unit.x, unit.y, '+15 HIT', '#c8912f', 11);
+      break;
+    case ABILITY.SHOCK: {
+      for (const other of battle.units) {
+        if (other.dead || other.side === unit.side) continue;
+        if (distance(unit, other) <= ability.range) {
+          const dmg = Math.max(1, ability.power + Math.round(unit.atk / 2) - Math.round(other.armor / 2));
+          damageUnit(battle, other, dmg, unit, { size: 13 });
+        }
+      }
+      break;
+    }
+    case ABILITY.BLOOM: {
+      for (const other of battle.units) {
+        if (other.dead || other.side !== unit.side) continue;
+        if (distance(unit, other) <= ability.range) healUnit(battle, other, ability.power);
+      }
+      break;
+    }
+    case ABILITY.RADIANCE: {
+      for (const other of battle.units) {
+        if (other.dead || other.side !== unit.side) continue;
+        if (distance(unit, other) <= ability.range) {
+          healUnit(battle, other, ability.power);
+          delete other.statuses.burn;
+        }
+      }
+      break;
+    }
+    case ABILITY.TAUNT: {
+      unit.statuses.braced = true;
+      for (const other of battle.units) {
+        if (other.dead || other.side === unit.side) continue;
+        if (distance(unit, other) <= ability.range) other.statuses.mark = { turns: 2 };
+      }
+      float(battle, unit.x, unit.y, 'TAUNT', '#b8384a', 12);
+      break;
+    }
+    default:
+      wentOff = false;
+  }
+  if (!wentOff) return false;
+  unit.ap -= ability.cost;
+  battle.ledger.apSpent += ability.cost;
+  // A counter-attack can kill the user mid-turn: the turn passes either way.
+  if (battle.phase !== 'over' && (unit.dead || unit.ap <= 0)) nextTurn(battle);
+  return true;
 }
 
-/** End the active unit's turn: clear its flags, tick its statuses, and pass to the next unit. */
-export function endTurn(battle) {
-  const unit = activeUnit(battle);
-  if (unit !== null) {
-    unit.moved = false;
-    unit.acted = false;
-    unit.extraMove = 0;
-    if (unit.rallyTurns > 0) {
-      unit.rallyTurns -= 1;
-      if (unit.rallyTurns === 0) unit.rally = 0;
-    }
-  }
-  advance(battle);
+/** Choose the boss's next order at the start of its turn, from its telegraph pattern. */
+export function pickIntent(battle, boss) {
+  const list = boss.telegraphs.length > 0 ? boss.telegraphs : boss.abilities;
+  const step = boss.patternStep ?? 0;
+  boss.patternStep = step + 1;
+  const abilityId = list[step % list.length] ?? boss.abilities[0];
+  const target = nearestEnemy(battle, boss);
+  boss.intent = { abilityId, targetId: target?.id ?? null };
+  return boss.intent;
 }
 
-/**
- * Pass the turn to the next living unit. At the start of each unit's turn its burns tick,
- * its mark and guard clear, and the mission's hold goal counts the rounds. Dead units are
- * skipped; a new round starts when the queue is empty.
- */
-function advance(battle) {
-  if (isOver(battle)) return;
-  for (;;) {
-    if (battle.queue.length === 0) {
-      battle.round += 1;
-      battle.queue = [...battle.order];
-      if (battle.mission.goal === 'hold' && battle.round > battle.mission.turns) {
-        checkEnd(battle);
-        if (!isOver(battle)) winBattle(battle);
-        return;
-      }
-    }
-    const id = battle.queue.shift();
-    const unit = unitById(battle, id);
-    if (unit === null || unit.hp <= 0) continue;
-    battle.activeId = id;
-    battle.turnCount += 1;
-    unit.marked = 0;
-    unit.guarding = false;
-    if (unit.burnTurns > 0) {
-      unit.burnTurns -= 1;
-      unit.hp = Math.max(0, unit.hp - unit.burn);
-      logLine(battle, `${unit.name} burns for ${unit.burn}.`, 'burn');
-      if (unit.hp === 0) {
-        logLine(battle, `${unit.name} falls.`, 'bad');
-        checkEnd(battle);
-        if (isOver(battle)) return;
-        continue;
-      }
-    }
-    // The turn limit: when every round of it is spent, the mission fails.
-    if (battle.round > battle.mission.turnLimit) {
-      loseBattle(battle, 'The war band overruns you.');
-      return;
-    }
-    battle.phase = unit.side === SIDE.PLAYER ? PHASE.PLAYER : PHASE.ENEMY;
+/** The closest living unit on the other side, preferring the weakest at equal distance. */
+export function nearestEnemy(battle, unit) {
+  let best = null;
+  for (const other of battle.units) {
+    if (other.dead || other.side === unit.side) continue;
+    const d = distance(unit, other);
+    if (!best || d < best.d || (d === best.d && other.hp < best.u.hp)) best = { u: other, d };
+  }
+  return best?.u ?? null;
+}
+
+/** Check victory/defeat after any change: a goal reached or a side wiped out. */
+export function checkOutcome(battle) {
+  if (battle.phase === 'over') return;
+  const players = battle.units.filter((u) => !u.dead && u.side === 'player');
+  const enemies = battle.units.filter((u) => !u.dead && u.side === 'enemy');
+  if (players.length === 0) {
+    finish(battle, false);
     return;
   }
-}
-
-/** Begin the battle after the intro: hand the turn to the first unit. */
-export function startBattle(battle) {
-  if (battle.phase !== PHASE.INTRO) return;
-  battle.phase = PHASE.PLAYER;
-  battle.queue = battle.order.slice(1);
-  const first = activeUnit(battle);
-  battle.phase = first !== null && first.side === SIDE.ENEMY ? PHASE.ENEMY : PHASE.PLAYER;
-}
-
-export function winBattle(battle) {
-  if (isOver(battle)) return;
-  battle.phase = PHASE.WON;
-  battle.result = { won: true, text: battle.mission.reward };
-  logLine(battle, 'Victory.', 'good');
-}
-
-export function loseBattle(battle, reason) {
-  if (isOver(battle)) return;
-  battle.phase = PHASE.LOST;
-  battle.result = { won: false, text: reason };
-  logLine(battle, 'Defeat.', 'bad');
-}
-
-/** Whether the mission's goal is met, or the party is gone: sets the battle's end. */
-export function checkEnd(battle) {
-  if (isOver(battle)) return;
-  if (unitsOf(battle, SIDE.PLAYER).length === 0) {
-    loseBattle(battle, 'Your whole party has fallen.');
+  if (battle.goal === 'slay') {
+    const bossAlive = enemies.some((u) => u.boss);
+    if (!bossAlive) finish(battle, true);
     return;
   }
-  if (battle.mission.goal === 'rout' && unitsOf(battle, SIDE.ENEMY).length === 0) {
-    winBattle(battle);
-  }
+  if (enemies.length === 0) finish(battle, true);
 }
 
-/** A short terrain summary of a tile, for the hover line. */
-export function tileSummary(battle, x, y) {
-  const tile = tileAt(battle.board, x, y);
-  if (tile === null) return '';
-  const terrain = terrainAt(battle.board, x, y);
-  const unit = alive(battle).find((u) => u.x === x && u.y === y);
-  return `${terrain.name}${unit ? `: ${unit.name} ${unit.hp}/${unit.maxHp}` : ''}`;
+/** Close the battle with an outcome, and fill the ledger's closing numbers. */
+export function finish(battle, won) {
+  if (battle.phase === 'over') return;
+  battle.phase = 'over';
+  battle.outcome = won ? 'won' : 'lost';
+  battle.ledger.partyEnd = battle.units.filter((u) => !u.dead && u.side === 'player').length;
+  battle.ledger.enemiesEnd = battle.units.filter((u) => !u.dead && u.side === 'enemy').length;
+  battle.ledger.rounds = battle.round;
 }
 
-export { HIT, neighbors };
+/** Tick the floating numbers; remove the spent ones. */
+export function tickFloating(battle, dt) {
+  for (const f of battle.floating) f.t -= dt;
+  battle.floating = battle.floating.filter((f) => f.t > 0);
+}
+
+/** The ledger rows shown on the victory sheet: label and exact value. */
+export function ledgerRows(battle) {
+  const l = battle.ledger;
+  return [
+    ['Rounds fought', String(l.rounds)],
+    ['Enemies defeated', `${l.kills} of ${l.enemiesStart}`],
+    ['Damage dealt', String(l.dmgDealt)],
+    ['Damage taken', String(l.dmgTaken)],
+    ['Hits landed', String(l.hits)],
+    ['Attacks missed', String(l.misses)],
+    ['Critical hits', String(l.crits)],
+    ['Counter-attacks', String(l.counters)],
+    ['Healing done', String(l.heals)],
+    ['Action points spent', String(l.apSpent)],
+    ['Party survivors', `${l.partyEnd} of ${l.partyStart}`],
+  ];
+}

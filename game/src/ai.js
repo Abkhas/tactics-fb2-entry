@@ -1,105 +1,143 @@
-// The enemy's planner: for one enemy unit it scores every reachable tile against every useful
-// ability and picks the best move-and-act, then hands the choice back to the battle engine.
-// It is deterministic given the battle's seeded random, so a battle replays the same way.
-// It reads battle state only; it never draws.
+// The enemy brain: one decision per step, so the UI can pace it and the player can watch. It
+// scores every order and every tile by the same numbers the player sees (hit chance, expected
+// damage, kill chance), plus a little weight for staying alive. Bosses follow their telegraph:
+// the order announced last round is the one they will try first.
 
-import { ABILITIES } from './units.js';
-import { distance, lineOfSight } from './board.js';
-import { abilityTargets, alive, basicAttack, freeTile, pathFor, previewAttack, reachableFor, unitsOf } from './battle.js';
+import {
+  activeUnitOf,
+  distance,
+  isAreaAbility,
+  moveTiles,
+  nextTurn,
+  previewAbility,
+  useAbility,
+  moveUnit,
+  unitAt,
+} from './battle.js';
+import { abilityOf } from './units.js';
 
-/** A rough worth of one target: damage expected, kills, heals, buffs. */
-function scoreAction(battle, unit, abilityId, tx, ty) {
-  const ability = ABILITIES[abilityId];
-  const target = alive(battle).find((u) => u.x === tx && u.y === ty);
-  if (target === null) return -Infinity;
-  if (ability.target === 'self') {
-    if (ability.kind === 'guard') return unit.hp <= unit.maxHp * 0.4 ? 3 : 0.5;
-    if (ability.kind === 'step') return 1;
-    return 0;
-  }
-  switch (ability.kind) {
-    case 'strike':
-    case 'bolt':
-    case 'pierce': {
-      const preview = previewAttack(battle, unit, target, abilityId);
-      let score = (preview.hit / 100) * preview.damage;
-      if ((preview.hit / 100) * preview.damage >= target.hp) score += 8;
-      score -= (preview.counter / 100) * preview.counterDamage * 0.6;
-      return score;
-    }
-    case 'heal': {
-      const missing = target.maxHp - target.hp;
-      return missing <= 0 ? -1 : Math.min(ability.power, missing) * 0.9;
-    }
-    case 'rally':
-      return target.rally > 0 ? -1 : 2.5;
-    case 'mark':
-      return target.marked > 0 ? -1 : 2;
-    case 'burn':
-      return 2 + ability.power * 0.5 + (target.hp <= ability.power ? 8 : 0);
-    case 'shove': {
-      const damage = ability.power;
-      const behind = freeTile(battle, tx + Math.sign(tx - unit.x), ty + Math.sign(ty - unit.y), target.id) ? 1 : 0;
-      return damage + behind * 0.5;
-    }
-    default:
-      return 0;
-  }
+/** Expected value of an attack: hit chance times damage, with a bonus for a kill. */
+function attackValue(battle, unit, abilityId, target) {
+  const p = previewAbility(battle, unit, abilityId, target.x, target.y);
+  if (!p) return -1;
+  const dmg = (p.dmgMin + p.dmgMax) / 2;
+  return (p.hit / 100) * (dmg + (p.kill / 100) * target.maxHp * 0.6);
 }
 
-/** Every ability of the unit worth trying, and for enemies the damaging ones. */
-function usefulAbilities(unit, side) {
-  if (side === 'enemy') {
-    return unit.abilities.filter((id) => {
-      const kind = ABILITIES[id].kind;
-      return kind === 'strike' || kind === 'bolt' || kind === 'pierce' || kind === 'burn' || kind === 'mark' || kind === 'shove';
-    });
+/** How good a tile is to stand on: cover, and being near the enemy. */
+function tileValue(battle, unit, x, y) {
+  const code = battle.terrain[y][x];
+  const cover = code === 'r' ? 2 : code === 'f' ? 1.5 : code === 'h' ? 1 : 0;
+  const enemy = nearestPlayer(battle, unit, x, y);
+  const d = enemy ? Math.max(Math.abs(enemy.x - x), Math.abs(enemy.y - y)) : 9;
+  return cover + Math.max(0, 4 - Math.abs(d - 2));
+}
+
+function nearestPlayer(battle, unit, x = unit.x, y = unit.y) {
+  let best = null;
+  for (const other of battle.units) {
+    if (other.dead || other.side === unit.side) continue;
+    const d = Math.max(Math.abs(other.x - x), Math.abs(other.y - y));
+    if (!best || d < best.d) best = { ...other, d };
   }
-  return unit.abilities;
+  return best;
+}
+
+/** All (abilityId, target) options the unit has the AP for. */
+function options(battle, unit) {
+  const out = [];
+  for (const abilityId of unit.abilities) {
+    const ability = abilityOf(abilityId);
+    if (!ability || unit.ap < ability.cost) continue;
+    if (isAreaAbility(ability) || ability.range === 0) {
+      out.push({ abilityId, x: null, y: null });
+      continue;
+    }
+    for (const other of battle.units) {
+      if (other.dead || other.id === unit.id) continue;
+      const wantEnemy = ability.target === 'enemy';
+      if (wantEnemy !== (other.side !== unit.side)) continue;
+      if (distance(unit, other) <= ability.range) out.push({ abilityId, x: other.x, y: other.y });
+    }
+  }
+  return out;
 }
 
 /**
- * Decide the active enemy unit's turn: returns { path, abilityId, x, y } where path is the move
- * (or null) and the ability is aimed at (x, y) (or null to skip). Prefers acting; falls back to
- * closing distance on the nearest player unit.
+ * One step of the enemy's turn: move if that helps, else use the best order, else end the turn.
+ * Returns a description of what it did ({ kind: 'move' | 'order' | 'end', ... }).
  */
-export function planEnemyTurn(battle, unit) {
-  const reached = reachableFor(battle, unit);
-  const candidates = [{ x: unit.x, y: unit.y }];
-  for (const node of reached.values()) {
-    if (node.x !== unit.x || node.y !== unit.y) candidates.push({ x: node.x, y: node.y });
-  }
-  const abilities = usefulAbilities(unit, 'enemy');
+export function enemyStep(battle) {
+  const unit = activeUnitOf(battle);
+  if (!unit || unit.side !== 'enemy') return { kind: 'none' };
+  const opts = options(battle, unit);
   let best = null;
-  for (const spot of candidates) {
-    const from = { ...unit, x: spot.x, y: spot.y };
-    for (const abilityId of abilities) {
-      const ability = ABILITIES[abilityId];
-      for (const target of alive(battle)) {
-        if (ability.target === 'enemy' && target.side === unit.side) continue;
-        if (ability.target === 'ally' && target.side !== unit.side) continue;
-        if (distance(spot.x, spot.y, target.x, target.y) > ability.range) continue;
-        if ((ability.kind === 'strike' || ability.kind === 'bolt' || ability.kind === 'pierce') && !lineOfSight(battle.board, spot.x, spot.y, target.x, target.y)) continue;
-        let score = scoreAction(battle, from, abilityId, target.x, target.y);
-        // Acting sooner is better than acting after a long walk: a small penalty for distance.
-        score -= distance(unit.x, unit.y, spot.x, spot.y) * 0.1;
-        if (best === null || score > best.score) best = { score, path: pathFor(battle, unit, spot.x, spot.y), abilityId, x: target.x, y: target.y };
+  for (const o of opts) {
+    const ability = abilityOf(o.abilityId);
+    let value = 0;
+    if (o.x === null) {
+      // Self or area orders: worth it when it helps or hurts something.
+      if (ability.target === 'enemy') {
+        const inRange = battle.units.filter(
+          (u) => !u.dead && u.side !== unit.side && distance(unit, u) <= ability.range,
+        ).length;
+        value = inRange * 3 + (ability.kind === 'shock' ? 2 : 0);
+      } else if (ability.kind === 'guard' || ability.kind === 'taunt') {
+        value = 2;
+      } else if (ability.kind === 'rally' || ability.kind === 'heal') {
+        value = unit.hp < unit.maxHp * 0.6 ? 4 : 1;
+      } else {
+        value = 1.5;
+      }
+    } else {
+      const target = unitAt(battle, o.x, o.y);
+      if (!target) continue;
+      if (ability.target === 'enemy') value = attackValue(battle, unit, o.abilityId, target);
+      else value = target.hp < target.maxHp * 0.7 ? 3 : 0.5;
+    }
+    if (!best || value > best.value) best = { ...o, value };
+  }
+
+  // Move first when the target is out of reach or a better tile is close.
+  let moved = false;
+  if (!unit.hasMoved && unit.ap >= 1) {
+    const tiles = [...moveTiles(battle, unit)];
+    if (tiles.length > 0) {
+      let bestTile = null;
+      for (const key of tiles) {
+        const [x, y] = key.split(',').map(Number);
+        const v = tileValue(battle, unit, x, y);
+        if (!bestTile || v > bestTile.v) bestTile = { x, y, v };
+      }
+      const now = tileValue(battle, unit, unit.x, unit.y);
+      // Move only if it is clearly better, or the best order has no target in reach.
+      if (bestTile && (bestTile.v > now + 0.5 || (best === null && bestTile.v > now))) {
+        moveUnit(battle, unit, bestTile.x, bestTile.y);
+        moved = true;
+        if (battle.activeId !== unit.id) return { kind: 'move', unit, x: bestTile.x, y: bestTile.y, ended: true };
+        return { kind: 'move', unit, x: bestTile.x, y: bestTile.y };
       }
     }
   }
-  if (best !== null && best.score > 0.2) return best;
-  // Nothing worth doing from here: walk toward the nearest living player unit instead.
-  const foes = unitsOf(battle, 'player');
-  if (foes.length === 0) return { path: null, abilityId: null, x: unit.x, y: unit.y };
-  let goal = foes[0];
-  for (const foe of foes) if (distance(unit.x, unit.y, foe.x, foe.y) < distance(unit.x, unit.y, goal.x, goal.y)) goal = foe;
-  let nearest = null;
-  for (const node of reached.values()) {
-    const d = distance(node.x, node.y, goal.x, goal.y);
-    if (nearest === null || d < nearest.d || (d === nearest.d && node.cost < nearest.cost)) nearest = { ...node, d };
+  if (best && (best.value >= 0.8 || unit.ap <= 1)) {
+    // Bosses follow their telegraph: do the announced order if there is a valid way to, else
+    // do the best order instead.
+    const announced = unit.boss && unit.intent ? unit.intent.abilityId : null;
+    const announcedOption = announced ? opts.find((o) => o.abilityId === announced) : null;
+    const choice = announcedOption ?? best;
+    const tx = choice.x;
+    const ty = choice.y;
+    if (useAbility(battle, unit, choice.abilityId, tx, ty)) {
+      return { kind: 'order', unit, abilityId: choice.abilityId, x: tx, y: ty };
+    }
+    // The order did not land: do not let the same step repeat forever.
+    nextTurn(battle);
+    return { kind: 'end', unit };
   }
-  if (nearest === null || (nearest.x === unit.x && nearest.y === unit.y)) return { path: null, abilityId: null, x: unit.x, y: unit.y };
-  return { path: pathFor(battle, unit, nearest.x, nearest.y), abilityId: null, x: unit.x, y: unit.y };
+  if (moved && unit.ap >= 1 && !unit.hasMoved) {
+    // Still AP left after a move: try again next step.
+    return { kind: 'move', unit };
+  }
+  nextTurn(battle);
+  return { kind: 'end', unit };
 }
-
-export { basicAttack, abilityTargets };

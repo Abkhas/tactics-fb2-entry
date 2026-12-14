@@ -1,55 +1,65 @@
-// Boot and the one loop: input is read every frame, the UI advances the battle in fixed 1/60 s
-// steps (several in a slow frame, none in a fast one), and the renderer paints what is there.
-// ?seed=N fixes the battles' rolls. ?shot=title|battle|preview|end (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets window.__shotReady for a
-// screenshot. This file only wires the modules together; the rules live in battle.js.
+// The entry point: size the canvas, run the frame loop, and hand each frame to the UI.
+// The canvas keeps a fixed 1280x720 logical view and is scaled to the window (letterboxed), so
+// every screen lays out the same at any size. `?shot=` and `?seed=` stage a scene for the
+// screenshots; nothing else here knows about the game.
 
-import { STEP } from './config.js';
-import { createRenderer, SCREEN } from './render.js';
-import { createUI } from './ui.js';
+import { VIEW } from './config.js';
+import { createInput } from './input.js';
+import { createUi } from './ui.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-
 const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(window.location.search);
+const seed = Number(params.get('seed') ?? 7) || 7;
+const game = createUi(seed);
+
+let scale = 1;
+let offsetX = 0;
+let offsetY = 0;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  canvas.style.width = `${w}px`;
+  canvas.style.height = `${h}px`;
+  scale = Math.min(canvas.width / VIEW.width, canvas.height / VIEW.height);
+  offsetX = (canvas.width - VIEW.width * scale) / 2;
+  offsetY = (canvas.height - VIEW.height * scale) / 2;
+}
+resize();
+window.addEventListener('resize', resize);
+
+const input = createInput(canvas);
+input.setView({ scale, x: offsetX, y: offsetY });
+
+// Stage a screenshot scene (?shot=battle|preview|campaign|victory) before the first frame.
+const shot = params.get('shot');
+if (shot) stageShot(game, shot, seed);
+
 const status = document.getElementById('status');
-const renderer = createRenderer(canvas);
-const game = createUI(renderer);
 
-function announce(message) {
-  status.textContent = message;
-}
-
-function runShot(name) {
-  stageShot(name, game.ui, renderer);
-  // Painted synchronously so a screenshot taken right after load already has the frame.
-  game.draw();
-  game.draw();
-  window.__shotReady = true;
-}
-
-function runGame() {
-  let accumulator = 0;
-  let last = performance.now();
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    while (accumulator >= STEP) {
-      game.update(STEP);
-      accumulator -= STEP;
-    }
-    game.draw();
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  game.handleInput(input);
+  game.update(dt);
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.rect(0, 0, VIEW.width, VIEW.height);
+  ctx.clip();
+  game.draw(ctx);
+  ctx.restore();
+  const active = game.state.battle?.units.find((u) => u.id === game.state.battle.activeId);
+  if (status && active) {
+    status.textContent = `${game.state.screen}: ${active.name}'s turn, ${active.hp} of ${active.maxHp} health.`;
   }
-  announce('Emberwatch Tactics. Press Space or click to take command.');
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
-
-export { SCREEN };
+requestAnimationFrame(frame);

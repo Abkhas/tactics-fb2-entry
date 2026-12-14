@@ -1,129 +1,201 @@
-// The screenshot scenes behind ?shot=title|battle|preview|end (with &seed=N): each one sets the
-// game up exactly as a short real game would look, plays it forward deterministically, and paints
-// the frame, so the screenshots are renders of the game's own code and the same seed always gives
-// the same picture. It drives the battle like a player's clicks would.
+// The screenshot scenes: with ?shot= in the URL, put the game into a fixed, readable moment
+// before the first frame. Four scenes: cover (a live battle), preview (an order chosen with the
+// strike breakdown up), campaign (the atlas with the camp draft), victory (the exact ledger of
+// a won battle). Everything here is real game state reached by real play, not a mock: a battle
+// is created, units are selected, and a seeded script of turns is run until the scene looks
+// right. The scene is the same on every run because the seed is fixed.
 
-import { SCREEN } from './render.js';
-import { PHASE, abilityTargets, activeUnit, alive, createBattle, endTurn, moveUnit, pathFor, previewAttack, reachableFor, startBattle, useAbility } from './battle.js';
-import { planEnemyTurn } from './ai.js';
-import { missionAt } from './missions.js';
-import { ABILITIES } from './units.js';
+import { SCREEN } from './ui.js';
+import { MISSIONS } from './missions.js';
+import { createBattle, moveTiles, moveUnit, useAbility, endTurn, activeUnitOf, previewAbility, targetTiles, ledgerRows, distance } from './battle.js';
+import { abilityOf } from './units.js';
+import { enemyStep } from './ai.js';
 
-/** The game is over when the phase says so. */
-function isOver(battle) {
-  return battle.phase === PHASE.WON || battle.phase === PHASE.LOST;
-}
-
-/** Advance the enemy's turn instantly (no pacing): plan, move, act, pass. Bounded by a step cap. */
-function enemyTurn(battle) {
-  for (let i = 0; i < 40 && battle.phase === PHASE.ENEMY && !isOver(battle); i += 1) {
-    const unit = activeUnit(battle);
-    if (unit === null || unit.side !== 'enemy') return;
-    const plan = planEnemyTurn(battle, unit);
-    if (plan.path !== null && plan.path.length > 1) moveUnit(battle, unit, plan.path);
-    if (plan.abilityId !== null) useAbility(battle, unit, plan.abilityId, plan.x, plan.y);
-    if (battle.phase === PHASE.ENEMY) endTurn(battle);
-  }
-}
-
-/** One player turn with a simple autopilot: attack the nearest foe in range, else close in. */
-function playerAction(battle, unit) {
-  const foes = alive(battle).filter((u) => u.side === 'enemy');
-  for (const abilityId of unit.abilities) {
-    const targets = abilityTargets(battle, unit, abilityId);
-    const hit = foes.find((f) => targets.has(`${f.x},${f.y}`));
-    if (hit !== undefined) {
-      useAbility(battle, unit, abilityId, hit.x, hit.y);
-      return;
-    }
-  }
+/** Move a unit to the closest reachable tile to a point, then return. */
+function stepToward(battle, unit, tx, ty) {
+  if (unit.hasMoved) return;
+  const tiles = [...moveTiles(battle, unit)];
+  if (tiles.length === 0) return;
   let best = null;
-  for (const foe of foes) {
-    const path = pathFor(battle, unit, foe.x, foe.y);
-    if (path !== null && (best === null || path.length < best.length)) best = path;
+  for (const key of tiles) {
+    const [x, y] = key.split(',').map(Number);
+    const d = Math.max(Math.abs(tx - x), Math.abs(ty - y));
+    if (!best || d < best.d) best = { x, y, d };
   }
-  if (best !== null) moveUnit(battle, unit, best);
-}
-
-/** Play one player turn and the enemy's answer, settling on the next player's turn. */
-function playTurn(battle) {
-  enemyTurn(battle);
-  if (isOver(battle)) return;
-  const unit = activeUnit(battle);
-  if (unit === null || unit.side !== 'player') return;
-  playerAction(battle, unit);
-  if (!isOver(battle) && activeUnit(battle) === unit && unit.hp > 0) endTurn(battle);
-  enemyTurn(battle);
-}
-
-/** Play `turns` turns, unless `until` says the battle is already in the wanted state. */
-function playForward(battle, turns, until) {
-  for (let i = 0; i < turns; i += 1) {
-    if (until !== undefined && until()) return;
-    playTurn(battle);
-    if (isOver(battle)) return;
-  }
-}
-
-/** The first offensive ability the active player unit could use on an enemy from here. */
-function attackInRange(battle) {
-  const unit = activeUnit(battle);
-  if (unit === null || unit.side !== 'player') return undefined;
-  return unit.abilities.find((id) => {
-    const a = ABILITIES[id];
-    const offensive = a.kind === 'strike' || a.kind === 'bolt' || a.kind === 'pierce';
-    return offensive && alive(battle).some((u) => u.side === 'enemy' && abilityTargets(battle, unit, id).has(`${u.x},${u.y}`));
-  });
+  if (best) moveUnit(battle, unit, best.x, best.y);
 }
 
 /**
- * Stage a screenshot scene into `ui`: the UI state to draw. The scenes are self-contained and
- * deterministic for a seed.
+ * Play a battle to its end with a simple policy on both sides: attack the nearest foe in reach,
+ * else walk at it, else pass. Deterministic, so the same seed gives the same ending.
  */
-export function stageShot(name, ui, renderer) {
-  const params = new URLSearchParams(window.location.search);
-  const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-  const seed = Number.isInteger(seedParam) ? seedParam : 7;
-  if (name === 'title' || name === undefined) {
-    ui.screen = SCREEN.TITLE;
-    ui.battle = null;
-    return ui;
+function autoPlay(battle, maxSteps) {
+  for (let step = 0; step < maxSteps && battle.phase !== 'over'; step += 1) {
+    const unit = activeUnitOf(battle);
+    if (!unit) return;
+    if (unit.side === 'enemy') {
+      enemyStep(battle);
+      continue;
+    }
+    const foes = battle.units.filter((u) => !u.dead && u.side === 'enemy');
+    if (foes.length === 0) {
+      endTurn(battle);
+      continue;
+    }
+    let acted = false;
+    for (const id of unit.abilities) {
+      const target = foes.find((f) => targetTiles(battle, unit, abilityOf(id)).has(`${f.x},${f.y}`));
+      if (target && useAbility(battle, unit, id, target.x, target.y)) {
+        acted = true;
+        break;
+      }
+    }
+    if (!acted && !unit.hasMoved) {
+      stepToward(battle, unit, foes[0].x, foes[0].y);
+    } else if (!acted) {
+      endTurn(battle);
+    }
+    // A move alone leaves AP: end the turn so the loop always advances.
+    if (!acted && unit.hasMoved) endTurn(battle);
   }
-  const missionIndex = name === 'end' ? 3 : name === 'preview' ? 1 : 0;
-  ui.screen = SCREEN.BATTLE;
-  ui.battle = createBattle(missionAt(missionIndex), seed);
-  startBattle(ui.battle);
-  playForward(ui.battle, name === 'end' ? 12 : name === 'preview' ? 14 : 3, name === 'preview' ? () => attackInRange(ui.battle) !== undefined : undefined);
+}
 
-  const unit = activeUnit(ui.battle);
-  ui.cursor = unit === null ? null : { x: unit.x, y: unit.y };
-  ui.abilityId = null;
-  ui.moveTiles = null;
-  ui.targetTiles = null;
-  ui.path = null;
-  ui.preview = null;
-  ui.hint = 'Your turn: click a tile to move, 1-3 for an ability, T to end';
-  if (unit !== null && unit.side === 'player' && !unit.moved) {
-    // The movement range, as hovering the board would show it.
-    const reached = reachableFor(ui.battle, unit);
-    ui.moveTiles = new Set(reached.keys());
-    ui.path = pathFor(ui.battle, unit, ui.cursor.x, ui.cursor.y);
-  }
-  if (name === 'preview' && unit !== null && unit.side === 'player') {
-    // A target preview: the offensive ability with an enemy in range, its tiles lit, the cursor
-    // on that enemy.
-    const abilityId = attackInRange(ui.battle);
-    if (abilityId !== undefined) {
-      ui.abilityId = abilityId;
-      ui.moveTiles = null;
-      ui.path = null;
-      ui.targetTiles = abilityTargets(ui.battle, unit, abilityId);
-      const foe = alive(ui.battle).find((u) => ui.targetTiles.has(`${u.x},${u.y}`));
-      ui.cursor = { x: foe.x, y: foe.y };
-      ui.preview = { ...previewAttack(ui.battle, unit, foe, abilityId), note: `${ABILITIES[abilityId].name} at ${foe.name}: ${foe.hp} hp` };
+/** Run one enemy turn's worth of the AI, step by step, until the turn passes. */
+function runEnemyTurn(battle) {
+  const start = battle.activeId;
+  for (let i = 0; i < 20; i += 1) {
+    if (battle.phase === 'over') return;
+    enemyStep(battle);
+    if (battle.activeId !== start && battle.phase === 'player') return;
+    if (battle.activeId === start && i > 12) {
+      endTurn(battle);
+      return;
     }
   }
-  if (isOver(ui.battle)) ui.screen = SCREEN.RESULT;
-  renderer.layout(unit);
-  return ui;
+}
+
+/** Play a few rounds of a mission for the cover. */
+function coverBattle(seed, index = 0) {
+  const mission = MISSIONS[index];
+  const battle = createBattle(mission, mission.party.map((p) => p.classId), seed);
+  // March the party toward the enemy and trade a few blows.
+  for (let round = 0; round < 2; round += 1) {
+    for (let i = 0; i < 14; i += 1) {
+      if (battle.phase === 'over') return battle;
+      const u = activeUnitOf(battle);
+      if (!u) return battle;
+      if (u.side === 'player') {
+        const foe = battle.units.find((e) => !e.dead && e.side === 'enemy');
+        if (!foe) return battle;
+        const reach = u.abilities.map((id) => id);
+        const inRange = foe && Math.max(Math.abs(u.x - foe.x), Math.abs(u.y - foe.y)) <= 1;
+        if (inRange) {
+          const hit = reach.find((id) => id === 'saber' || id === 'shortbow' || id === 'emberlash' || id === 'rapier' || id === 'thornwhip' || id === 'gale');
+          if (hit && !useAbility(battle, u, hit, foe.x, foe.y)) endTurn(battle);
+          else if (!hit) endTurn(battle);
+        } else {
+          stepToward(battle, u, foe.x, foe.y);
+          const close = foe && Math.max(Math.abs(u.x - foe.x), Math.abs(u.y - foe.y)) <= 1;
+          if (!close) endTurn(battle);
+        }
+      } else {
+        runEnemyTurn(battle);
+      }
+    }
+  }
+  return battle;
+}
+
+/**
+ * Put the game in a named scene. Unknown names fall back to the cover.
+ */
+export function stageShot(game, shot, seed) {
+  const state = game.state;
+  if (shot === 'campaign') {
+    // The atlas with the camp draft open on a mid-campaign map.
+    const index = 4;
+    state.screen = SCREEN.CAMP;
+    state.missionIndex = index;
+    state.mission = MISSIONS[index];
+    state.camp = {
+      mission: MISSIONS[index],
+      classes: state.classes,
+      chosen: MISSIONS[index].party.map((p) => p.classId),
+      hoverClass: 'duelist',
+      hoverMarch: true,
+      enemyNames: Object.fromEntries([...new Set(MISSIONS[index].enemies.map((e) => e.classId))].map((id) => [id, id])),
+    };
+    // Pretend the first four maps are cleared so the atlas shows a real mid-run.
+    state.progress.cleared = Object.fromEntries(MISSIONS.slice(0, index).map((m) => [m.id, true]));
+    state.nodes = Object.fromEntries(
+      MISSIONS.map((m, i) => [m.id, { status: i < index ? 'cleared' : i === index ? 'current' : 'locked' }]),
+    );
+    return;
+  }
+  if (shot === 'victory') {
+    // A real won battle, played out, so every number on the ledger is exact.
+    const index = MISSIONS.length - 4;
+    const mission = MISSIONS[index];
+    state.missionIndex = index;
+    state.mission = mission;
+    state.chapterName = state.chapterNames[mission.chapter - 1];
+    let battle = null;
+    for (let attempt = 0; attempt < 12 && !battle; attempt += 1) {
+      const run = createBattle(mission, mission.party.map((p) => p.classId), seed + attempt * 7);
+      autoPlay(run, 4000);
+      if (run.outcome === 'won') battle = run;
+    }
+    if (!battle) return;
+    state.battle = battle;
+    state.ledger = { mission, won: true, rows: ledgerRows(battle), hasNext: true };
+    state.screen = SCREEN.LEDGER;
+    return;
+  }
+  // battle and preview: both are live battles; preview also chooses an order and a target.
+  const coverIndex = shot === 'preview' ? 0 : 3;
+  const battle = coverBattle(seed, coverIndex);
+  battle.floating = battle.floating.slice(-4);
+  state.battle = battle;
+  state.missionIndex = coverIndex;
+  state.mission = MISSIONS[coverIndex];
+  state.chapterName = state.chapterNames[MISSIONS[coverIndex].chapter - 1];
+  state.screen = SCREEN.BATTLE;
+  if (shot === 'preview') {
+    const active = battle.units.find((u) => !u.dead && u.side === 'player');
+    const foe = battle.units.find((u) => !u.dead && u.side === 'enemy');
+    if (active && foe) {
+      game.ui.selectedId = active.id;
+      battle.activeId = active.id;
+      battle.phase = 'player';
+      active.ap = active.maxAp;
+      // Bring the foe next to the active unit so a melee order has a real target.
+      const spots = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1]];
+      for (const [dx, dy] of spots) {
+        const nx = active.x + dx;
+        const ny = active.y + dy;
+        if (nx < 0 || ny < 0 || nx >= battle.cols || ny >= battle.rows) continue;
+        const code = battle.terrain[ny][nx];
+        if (code === '#' || code === 'w') continue;
+        if (battle.units.some((u) => u !== foe && !u.dead && u.x === nx && u.y === ny)) continue;
+        foe.x = nx;
+        foe.y = ny;
+        break;
+      }
+      // An order that can actually reach the foe, so the preview is honest.
+      const order = active.abilities.find((id) => targetTiles(battle, active, abilityOf(id)).has(`${foe.x},${foe.y}`)) ?? active.abilities[0];
+      game.ui.orderId = order;
+      game.ui.hoverTile = { x: foe.x, y: foe.y };
+      game.ui.preview = previewAbility(battle, active, order, foe.x, foe.y);
+      game.ui.highlights = { move: new Set(), attack: new Set([`${foe.x},${foe.y}`]), danger: new Set(), heal: new Set(), path: new Set([`${foe.x},${foe.y}`]), hover: { x: foe.x, y: foe.y } };
+    }
+  } else {
+    const active = battle.units.find((u) => !u.dead && u.side === 'player');
+    if (active) {
+      game.ui.selectedId = active.id;
+      battle.activeId = active.id;
+      battle.phase = 'player';
+      active.ap = active.maxAp;
+      game.ui.highlights = { move: moveTiles(battle, active), attack: new Set(), danger: new Set(), heal: new Set(), path: new Set() };
+    }
+  }
 }

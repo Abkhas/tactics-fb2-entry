@@ -1,91 +1,85 @@
-// Keyboard and pointer input for a tactics board: the pointer's tile under the mouse, clicks,
-// and the one-shot keys (confirm, cancel, end turn, the ability hotkeys 1-3, the menu keys).
-// Held keys and one-shot presses are kept apart: presses are queued as flags and taken once by
-// the UI loop, so a press between two frames is never lost and never counted twice.
-// It reads the canvas and the window only.
+// Pointer and keyboard input in logical view space: the canvas is scaled to the window, so the
+// renderer tells this module its scale and offset, and every position is converted back into the
+// fixed 1280x720 view the game lays out in. Clicks and key presses are queued and taken once, so
+// an event between two frames is never lost and never counted twice.
 
-import { BOARD, TILE } from './config.js';
-
-export const KEY = {
-  CONFIRM: 1,
-  CANCEL: 2,
-  END_TURN: 4,
-  MENU: 8,
-  HELP: 16,
-  RESTART: 32,
+/** The keys the game listens to, by their lower-case name. */
+const KEY_NAMES = {
+  Enter: 'enter',
+  Space: 'enter',
+  Escape: 'escape',
+  Backspace: 'escape',
+  KeyT: 't',
+  KeyM: 'm',
+  KeyH: 'h',
+  KeyR: 'r',
+  KeyC: 'c',
+  Digit1: '1',
+  Digit2: '2',
+  Digit3: '3',
+  Digit4: '4',
+  Digit5: '5',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
 };
-export const ABILITY_KEYS = 64; // + the ability index (1, 2, 3)
 
-/**
- * Attach input to the canvas. `view` is the current scale and offset of the logical view in the
- * window ({ scale, x, y }, set by the renderer), so the pointer maps back to a tile.
- */
-export function createInput(canvas, view) {
-  let mx = -1;
-  let my = -1;
-  let inBoard = false;
-  let keys = 0;
-  let clicked = null;
-  let hovered = null;
+/** Attach input to the canvas and window. */
+export function createInput(canvas) {
+  const view = { scale: 1, x: 0, y: 0 };
+  let pointer = { x: -1, y: -1, inside: false };
+  const clicks = [];
+  const keys = [];
 
-  function toBoard(event) {
+  function toView(event) {
     const rect = canvas.getBoundingClientRect();
-    const lx = ((event.clientX - rect.left) * (canvas.width / rect.width) - view.x) / view.scale;
-    const ly = ((event.clientY - rect.top) * (canvas.height / rect.height) - view.y) / view.scale;
-    const x = Math.floor((lx - BOARD.x) / TILE);
-    const y = Math.floor((ly - BOARD.y) / TILE);
-    return { x, y, inBoard: x >= 0 && y >= 0 && x < BOARD.cols && y < BOARD.rows, lx, ly };
+    const sx = canvas.width / rect.width;
+    const sy = canvas.height / rect.height;
+    const px = (event.clientX - rect.left) * sx;
+    const py = (event.clientY - rect.top) * sy;
+    return { x: (px - view.x) / view.scale, y: (py - view.y) / view.scale };
   }
 
   canvas.addEventListener('pointermove', (event) => {
-    const spot = toBoard(event);
-    inBoard = spot.inBoard;
-    hovered = inBoard ? { x: spot.x, y: spot.y } : null;
-    mx = spot.lx;
-    my = spot.ly;
+    const p = toView(event);
+    pointer = { ...p, inside: true };
   });
   canvas.addEventListener('pointerleave', () => {
-    inBoard = false;
-    hovered = null;
+    pointer = { ...pointer, inside: false };
   });
   canvas.addEventListener('pointerdown', (event) => {
-    const spot = toBoard(event);
-    clicked = { x: spot.x, y: spot.y, inBoard: spot.inBoard, lx: spot.lx, ly: spot.ly };
+    const p = toView(event);
+    pointer = { ...p, inside: true };
+    clicks.push(p);
   });
   window.addEventListener('keydown', (event) => {
     if (event.repeat) return;
-    if (event.code === 'Enter' || event.code === 'Space') keys |= KEY.CONFIRM;
-    else if (event.code === 'Escape' || event.code === 'Backspace') keys |= KEY.CANCEL;
-    else if (event.code === 'KeyT') keys |= KEY.END_TURN;
-    else if (event.code === 'KeyM') keys |= KEY.MENU;
-    else if (event.code === 'KeyH') keys |= KEY.HELP;
-    else if (event.code === 'KeyR') keys |= KEY.RESTART;
-    else if (event.code === 'Digit1') keys |= ABILITY_KEYS + 1;
-    else if (event.code === 'Digit2') keys |= ABILITY_KEYS + 2;
-    else if (event.code === 'Digit3') keys |= ABILITY_KEYS + 3;
-    else return;
+    const name = KEY_NAMES[event.code];
+    if (!name) return;
+    keys.push(name);
     event.preventDefault();
   });
 
   return {
-    /** The tile under the pointer, or null. */
-    hovered() {
-      return hovered;
+    /** The renderer's current scale and offset, needed to map the pointer back to the view. */
+    setView(v) {
+      view.scale = v.scale;
+      view.x = v.x;
+      view.y = v.y;
     },
-    /** Where the pointer is in logical view pixels (for panel buttons), -1 when off canvas. */
+    /** The pointer in view pixels (inside is false when it left the canvas). */
     pointer() {
-      return { x: mx, y: my, inBoard };
+      return pointer;
     },
-    /** The clicks since the last call, as { x, y, inBoard, lx, ly } or null. */
-    takeClick() {
-      const taken = clicked;
-      clicked = null;
+    /** All clicks since the last call, as { x, y } in view pixels. */
+    takeClicks() {
+      const taken = clicks.slice();
+      clicks.length = 0;
       return taken;
     },
-    /** The one-shot keys since the last call, as KEY flags (plus ABILITY_KEYS+i for hotkeys). */
+    /** All key names since the last call. */
     takeKeys() {
-      const taken = keys;
-      keys = 0;
+      const taken = keys.slice();
+      keys.length = 0;
       return taken;
     },
   };
