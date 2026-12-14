@@ -96,7 +96,29 @@ export const HIT = {
   longShotAt: 3,
   marked: 15,
   flank: 8,
+  flankFloor: 90,
 };
+
+/** The ember line: a burning front that sweeps from the enemy edge toward the party. */
+export const FIRE = { dmg: 3, burn: 2, burnTurns: 2, minCol: 4 };
+
+/** Side morale: a shared pool per side that shifts the hit chance and is shown in the rail. */
+export const MORALE = {
+  start: 50,
+  high: 70,
+  shaken: 30,
+  broken: 15,
+  highBonus: 5,
+  shakenPenalty: -10,
+  brokenPenalty: -25,
+  hit: 3,
+  miss: -2,
+  kill: 6,
+  death: -6,
+};
+
+/** The combo bonus: an order that exploits a marked or burning target hits harder. */
+export const COMBO = { hit: 10, dmg: 4 };
 
 /** Crit chance and multiplier, and the counter-attack's share of the attacker's damage. */
 export const CRIT = { chance: 10, mult: 1.6 };

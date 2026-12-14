@@ -3,7 +3,7 @@
 // telegraph and phase change, and records the exact ledger numbers. It knows nothing about
 // drawing or input: render.js paints it, ui.js drives it, ai.js decides enemy turns.
 
-import { AP, CRIT, COUNTER, HIT } from './config.js';
+import { AP, COMBO, CRIT, COUNTER, FIRE, HIT, MORALE } from './config.js';
 import { createRandom } from './random.js';
 import { ABILITY, TARGET, abilityOf, classOf, telegraphsOf } from './units.js';
 import { PARTY_SPOTS } from './missions.js';
@@ -98,6 +98,9 @@ export function createBattle(mission, partyIds, seed = 7) {
     goal: mission.goal,
     turnLimit: mission.turnLimit,
     seed,
+    // The ember line starts at the enemy edge and sweeps toward the party, one column a round.
+    fire: { col: mission.cols - 1 },
+    morale: { player: MORALE.start, enemy: MORALE.start },
     ledger: {
       rounds: 0,
       kills: 0,
@@ -132,8 +135,30 @@ export function createBattle(mission, partyIds, seed = 7) {
   return battle;
 }
 
+/**
+ * The ember line: it advances one column a round from the enemy edge toward the party and
+ * stops before the party's plaza. Whoever stands on it burns, on either side, and catches
+ * fire: the priced orders then decide whether they can afford to step off it.
+ */
+function advanceEmber(battle) {
+  if (!battle.fire) return;
+  if (battle.fire.col > FIRE.minCol) battle.fire.col -= 1;
+  for (const u of battle.units) {
+    if (u.dead || u.x !== battle.fire.col) continue;
+    damageUnit(battle, u, FIRE.dmg, null, { color: '#d9662f', label: `-${FIRE.dmg} EMBER`, size: 13 });
+    if (!u.dead) {
+      u.statuses.burn = { turns: FIRE.burnTurns, amount: FIRE.burn };
+      logEvent(battle, `${u.name} burns on the ember line.`);
+    }
+    if (battle.phase === 'over') return;
+  }
+}
+
 /** Sort this round's living units by initiative and make the first one active. */
 export function startRound(battle) {
+  // The fire moves after the first round, so round one opens on the board as placed.
+  if (battle.round > 1) advanceEmber(battle);
+  if (battle.phase === 'over') return;
   const alive = battle.units.filter((u) => !u.dead);
   battle.turnOrder = [...alive].sort((a, b) => {
     if (b.init !== a.init) return b.init - a.init;
@@ -292,6 +317,33 @@ function isFlanked(battle, attacker, target) {
   );
 }
 
+/** A side's morale, 0-100. */
+export function moraleOf(battle, side) {
+  return battle.morale?.[side] ?? MORALE.start;
+}
+
+/** Move a side's morale, clamped to the track. */
+function shiftMorale(battle, side, delta) {
+  if (!battle.morale || !side) return;
+  battle.morale[side] = Math.max(0, Math.min(100, battle.morale[side] + delta));
+}
+
+/** The hit term a side's morale adds right now. */
+function moraleTerm(battle, side) {
+  const m = moraleOf(battle, side);
+  if (m >= MORALE.high) return { label: 'High morale', value: MORALE.highBonus };
+  if (m <= MORALE.broken) return { label: 'Broken morale', value: MORALE.brokenPenalty };
+  if (m <= MORALE.shaken) return { label: 'Shaken morale', value: MORALE.shakenPenalty };
+  return { label: 'Morale', value: 0 };
+}
+
+/** Why an order on this target combos, if it does: a marked or burning foe is easy to exploit. */
+function comboOf(target) {
+  if (target?.statuses?.burn) return 'burning';
+  if (target?.statuses?.mark) return 'marked';
+  return null;
+}
+
 /**
  * The exact strike preview: the hit chance with every term that made it, the damage range, and
  * the kill chance. This is the same math the resolution uses, so what the panel shows is what
@@ -348,7 +400,8 @@ export function previewAbility(battle, unit, abilityId, tx, ty) {
     hit += HIT.marked;
     terms.push({ label: 'Marked', value: HIT.marked });
   }
-  if (isFlanked(battle, unit, target)) {
+  const flanked = isFlanked(battle, unit, target);
+  if (flanked) {
     hit += HIT.flank;
     terms.push({ label: 'Flanked', value: HIT.flank });
   }
@@ -356,16 +409,31 @@ export function previewAbility(battle, unit, abilityId, tx, ty) {
     hit += unit.aimBonus;
     terms.push({ label: 'Aimed', value: unit.aimBonus });
   }
+  const morale = moraleTerm(battle, unit.side);
+  if (morale.value !== 0) {
+    hit += morale.value;
+    terms.push(morale);
+  }
+  const combo = comboOf(target);
+  if (combo) {
+    hit += COMBO.hit;
+    terms.push({ label: `Combo · ${combo}`, value: COMBO.hit });
+  }
   if (target.statuses?.evade) {
     hit -= target.statuses.evade.amount;
     terms.push({ label: 'Target evading', value: -target.statuses.evade.amount });
   }
   hit = Math.max(HIT.min, Math.min(HIT.max, hit));
+  // A flanked shot never reads below 90: the floor is a real term, so the breakdown still adds up.
+  if (flanked && hit < HIT.flankFloor) {
+    terms.push({ label: 'Flank floor', value: HIT.flankFloor - hit });
+    hit = HIT.flankFloor;
+  }
 
   const power = ability.power ?? 0;
   const rally = unit.statuses?.rally?.amount ?? 0;
   const wither = unit.statuses?.wither?.amount ?? 0;
-  const raw = unit.atk + power + rally - wither - target.armor;
+  const raw = unit.atk + power + rally - wither - target.armor + (combo ? COMBO.dmg : 0);
   const dmgMin = Math.max(1, raw - 2);
   const dmgMax = Math.max(1, raw + 2);
   const critMin = Math.max(1, Math.floor(dmgMin * CRIT.mult));
@@ -380,6 +448,7 @@ export function previewAbility(battle, unit, abilityId, tx, ty) {
     dmgMin,
     dmgMax,
     kill,
+    combo,
     label: '',
   };
 }
@@ -421,12 +490,15 @@ export function damageUnit(battle, unit, amount, source, opts = {}) {
   if (opts.ledger !== false && source) {
     if (source.side === 'player') battle.ledger.dmgDealt += dmg;
     else battle.ledger.dmgTaken += dmg;
+  } else if (opts.ledger !== false && !source && unit.side === 'player') {
+    battle.ledger.dmgTaken += dmg;
   }
-  float(battle, unit.x, unit.y, `-${dmg}`, opts.color ?? (source?.side === 'player' ? PALETTE_HIT : PALETTE_KILL), opts.size ?? 15);
+  float(battle, unit.x, unit.y, opts.label ?? `-${dmg}`, opts.color ?? (source?.side === 'player' ? PALETTE_HIT : PALETTE_KILL), opts.size ?? 15);
   if (unit.hp <= 0 && !unit.dead) {
     unit.dead = true;
     unit.intent = null;
     if (source?.side === 'player') battle.ledger.kills += 1;
+    shiftMorale(battle, unit.side, MORALE.death);
     logEvent(battle, `${unit.name} falls.`);
     checkOutcome(battle);
   } else if (opts.checkBoss !== false) {
@@ -470,8 +542,9 @@ function rollsHit(battle, chance) {
 function strike(battle, unit, ability, target, chance) {
   const rally = unit.statuses?.rally?.amount ?? 0;
   const wither = unit.statuses?.wither?.amount ?? 0;
-  const raw = unit.atk + (ability.power ?? 0) + rally - wither - target.armor;
+  const raw = unit.atk + (ability.power ?? 0) + rally - wither - target.armor + (comboOf(target) ? COMBO.dmg : 0);
   if (rollsHit(battle, chance)) {
+    shiftMorale(battle, unit.side, MORALE.hit);
     const variance = Math.floor(battle.random() * 5) - 2;
     let dmg = Math.max(1, raw + variance);
     const crit = battle.random() * 100 < CRIT.chance;
@@ -481,7 +554,9 @@ function strike(battle, unit, ability, target, chance) {
       float(battle, target.x, target.y, 'CRIT', '#d98324', 12);
     }
     battle.ledger.hits += 1;
+    const wasAlive = !target.dead;
     const dealt = damageUnit(battle, target, dmg, unit, { color: crit ? '#d98324' : PALETTE_HIT, size: crit ? 19 : 15 });
+    if (wasAlive && target.dead) shiftMorale(battle, unit.side, MORALE.kill);
     // A surviving enemy with a melee weapon answers back.
     if (!target.dead && target.side !== unit.side && distance(unit, target) <= 1) {
       const counterAbility = target.abilities.map(abilityOf).find((a) => a && a.range === 1 && a.target === TARGET.ENEMY && a.kind === ABILITY.STRIKE);
@@ -494,6 +569,7 @@ function strike(battle, unit, ability, target, chance) {
     }
   } else {
     battle.ledger.misses += 1;
+    shiftMorale(battle, unit.side, MORALE.miss);
     float(battle, target.x, target.y, 'MISS', '#8b8378', 14);
   }
 }
@@ -713,5 +789,6 @@ export function ledgerRows(battle) {
     ['Healing done', String(l.heals)],
     ['Action points spent', String(l.apSpent)],
     ['Party survivors', `${l.partyEnd} of ${l.partyStart}`],
+    ['Final morale', `${Math.round(battle.morale?.player ?? MORALE.start)} / ${Math.round(battle.morale?.enemy ?? MORALE.start)}`],
   ];
 }

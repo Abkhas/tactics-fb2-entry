@@ -7,7 +7,7 @@ import { AI_AFTER_MOVE, AI_THINK, AP, LAYOUT, VIEW } from './config.js';
 import { createBattle, endTurn, moveTiles, moveUnit, nextTurn, previewAbility, targetTiles, tickFloating, useAbility, isAreaAbility, ledgerRows, activeUnitOf } from './battle.js';
 import { enemyStep } from './ai.js';
 import { MISSIONS, PARTY_SPOTS, CHAPTERS } from './missions.js';
-import { ALL_CLASSES, CLASSES, abilityOf } from './units.js';
+import { ABILITIES, ALL_CLASSES, BOSSES, CLASSES, ENEMY_CLASSES, abilityOf } from './units.js';
 import { clearMission, clearedCount, loadProgress, missionStatus, partyFor, saveProgress } from './campaign.js';
 import { drawAtlas, drawBattleScreen, drawHelp, drawLedger, drawTitle, boardGeometry, tileAtPoint, atlasNodeWidth } from './render.js';
 
@@ -41,12 +41,23 @@ export function createUi(seed = 7) {
     progress,
     chapterName: CHAPTERS[MISSIONS[Math.min(progress.current, MISSIONS.length - 1)].chapter - 1],
     chapterNames: CHAPTERS,
-    counts: {
-      classes: Object.keys(CLASSES).length,
-      skills: new Set(Object.values(CLASSES).flatMap((c) => c.abilities)).size,
-      maps: MISSIONS.length,
-      bosses: Object.values(ALL_CLASSES).filter((c) => c.boss).length,
-    },
+    // Ten counts, each one measured from the data: nothing here is a label without a number.
+    counts: (() => {
+      const playerSkills = new Set(Object.values(CLASSES).flatMap((c) => c.abilities));
+      const bossSkills = new Set(Object.values(BOSSES).flatMap((c) => c.abilities));
+      return {
+        classes: Object.keys(CLASSES).length,
+        skills: Object.values(CLASSES).reduce((n, c) => n + c.abilities.length, 0),
+        bossSkills: bossSkills.size,
+        telegraphOrders: new Set(Object.values(BOSSES).flatMap((c) => c.telegraphs ?? [])).size,
+        bosses: Object.values(ALL_CLASSES).filter((c) => c.boss).length,
+        maps: MISSIONS.length,
+        kinds: new Set(Object.values(ABILITIES).map((a) => a.kind)).size,
+        sharedSkills: [...playerSkills].filter((id) => bossSkills.has(id)).length,
+        chapters: CHAPTERS.length,
+        warBands: Object.keys(ENEMY_CLASSES).length,
+      };
+    })(),
     classes: DRAFT_CLASSES,
     missions: MISSIONS,
     nodes: {},

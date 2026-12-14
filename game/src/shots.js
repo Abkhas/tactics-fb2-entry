@@ -77,32 +77,40 @@ function runEnemyTurn(battle) {
 /** Play a few rounds of a mission for the cover. */
 function coverBattle(seed, index = 0) {
   const mission = MISSIONS[index];
-  const battle = createBattle(mission, mission.party.map((p) => p.classId), seed);
-  // March the party toward the enemy and trade a few blows.
-  for (let round = 0; round < 2; round += 1) {
-    for (let i = 0; i < 14; i += 1) {
-      if (battle.phase === 'over') return battle;
-      const u = activeUnitOf(battle);
-      if (!u) return battle;
+  const play = (rounds) => {
+    const battle = createBattle(mission, mission.party.map((p) => p.classId), seed);
+    // March the party toward the enemy and trade a few blows.
+    for (let round = 0; round < rounds; round += 1) {
+      for (let i = 0; i < 14; i += 1) {
+        if (battle.phase === 'over') return battle;
+        const u = activeUnitOf(battle);
+        if (!u) return battle;
       if (u.side === 'player') {
         const foe = battle.units.find((e) => !e.dead && e.side === 'enemy');
         if (!foe) return battle;
         const reach = u.abilities.map((id) => id);
         const inRange = foe && Math.max(Math.abs(u.x - foe.x), Math.abs(u.y - foe.y)) <= 1;
-        if (inRange) {
-          const hit = reach.find((id) => id === 'saber' || id === 'shortbow' || id === 'emberlash' || id === 'rapier' || id === 'thornwhip' || id === 'gale');
-          if (hit && !useAbility(battle, u, hit, foe.x, foe.y)) endTurn(battle);
-          else if (!hit) endTurn(battle);
+          if (inRange) {
+            const hit = reach.find((id) => id === 'saber' || id === 'shortbow' || id === 'emberlash' || id === 'rapier' || id === 'thornwhip' || id === 'gale');
+            if (hit && !useAbility(battle, u, hit, foe.x, foe.y)) endTurn(battle);
+            else if (!hit) endTurn(battle);
+          } else {
+            stepToward(battle, u, foe.x, foe.y);
+            const close = foe && Math.max(Math.abs(u.x - foe.x), Math.abs(u.y - foe.y)) <= 1;
+            if (!close) endTurn(battle);
+          }
         } else {
-          stepToward(battle, u, foe.x, foe.y);
-          const close = foe && Math.max(Math.abs(u.x - foe.x), Math.abs(u.y - foe.y)) <= 1;
-          if (!close) endTurn(battle);
+          runEnemyTurn(battle);
         }
-      } else {
-        runEnemyTurn(battle);
       }
     }
-  }
+    return battle;
+  };
+  // A cover wants a live fight: if two rounds wiped the party, show fewer rounds instead.
+  const live = (b) => b.phase !== 'over' && b.units.some((u) => !u.dead && u.side === 'player');
+  let battle = play(2);
+  if (!live(battle)) battle = play(1);
+  if (!live(battle)) battle = play(0);
   return battle;
 }
 
@@ -111,6 +119,10 @@ function coverBattle(seed, index = 0) {
  */
 export function stageShot(game, shot, seed) {
   const state = game.state;
+  if (shot === 'help') {
+    state.screen = SCREEN.HELP;
+    return;
+  }
   if (shot === 'campaign') {
     // The atlas with the camp draft open on a mid-campaign map.
     const index = 4;
@@ -181,7 +193,9 @@ export function stageShot(game, shot, seed) {
         foe.y = ny;
         break;
       }
-      // An order that can actually reach the foe, so the preview is honest.
+      // An order that can actually reach the foe, so the preview is honest. The foe is marked
+      // first, so the shot shows the combo line as well as the plain hit breakdown.
+      foe.statuses.mark = { turns: 2 };
       const order = active.abilities.find((id) => targetTiles(battle, active, abilityOf(id)).has(`${foe.x},${foe.y}`)) ?? active.abilities[0];
       game.ui.orderId = order;
       game.ui.hoverTile = { x: foe.x, y: foe.y };
@@ -195,6 +209,8 @@ export function stageShot(game, shot, seed) {
       battle.activeId = active.id;
       battle.phase = 'player';
       active.ap = active.maxAp;
+      // Keep an order open so the panel shows the unit's kit, not an empty card.
+      game.ui.orderId = active.abilities[0];
       game.ui.highlights = { move: moveTiles(battle, active), attack: new Set(), danger: new Set(), heal: new Set(), path: new Set() };
     }
   }

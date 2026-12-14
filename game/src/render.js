@@ -4,7 +4,7 @@
 // the defeat sheet). Nothing here changes the game state: the renderer reads a state and paints
 // it. ui.js decides what is drawn and handles clicks; battle.js and campaign.js own the data.
 
-import { AP, FONT, ISO, LAYOUT, PALETTE, VIEW } from './config.js';
+import { AP, FIRE, FONT, ISO, LAYOUT, MORALE, PALETTE, VIEW } from './config.js';
 import { abilityOf } from './units.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -311,6 +311,18 @@ const TERRAIN = {
   '#': { top: '#cdbb9c', left: '#a18d6e', right: '#907d60', lift: 34 },
 };
 
+/** The ember line on one tile: a warm stain on the top face and a few small flames. */
+function drawEmberTile(ctx, cx, cy, lift) {
+  const top = diamondAt(cx, cy, lift);
+  polygon(ctx, top, 'rgba(217, 102, 47, 0.28)', 'rgba(160, 50, 20, 0.8)', 1.6);
+  for (const [dx, dy, r] of [[-11, 1, 3], [0, 4, 4], [11, 0, 2.8]]) {
+    const fx = cx + dx;
+    const fy = cy - lift + dy;
+    polygon(ctx, [{ x: fx - r, y: fy }, { x: fx, y: fy - r * 2.3 }, { x: fx + r, y: fy }], '#f6b93b');
+    polygon(ctx, [{ x: fx - r * 0.5, y: fy }, { x: fx, y: fy - r * 1.2 }, { x: fx + r * 0.5, y: fy }], '#e05a1f');
+  }
+}
+
 /** One terrain tile, raised by its own height: walls down to the base, then the top face. */
 function drawTerrain(ctx, code, cx, cy) {
   const t = TERRAIN[code] ?? TERRAIN['.'];
@@ -401,6 +413,7 @@ export function drawBoard(ctx, battle, board, view = {}) {
       if (hl.heal?.has(key)) drawHighlightTile(ctx, c.x, c.y, lift, PALETTE.heal, PALETTE.healEdge);
       if (hl.danger?.has(key)) drawHighlightTile(ctx, c.x, c.y, lift, PALETTE.danger, PALETTE.dangerEdge);
       drawTerrain(ctx, code, c.x, c.y);
+      if (battle.fire && x === battle.fire.col) drawEmberTile(ctx, c.x, c.y, lift);
       if (hl.path?.has(key)) {
         circle(ctx, c.x, c.y - lift, 3.4, PALETTE.path);
       }
@@ -449,7 +462,7 @@ const WEAPON = {
 /** Draw a unit token standing on a tile: shadow, body, head, weapon, hp bar and statuses. */
 export function drawUnitAt(ctx, unit, center, lift = 0, view = {}) {
   const pal = sidePalette(unit);
-  const s = unit.boss ? 1.4 : 1;
+  const s = unit.boss ? 1.7 : 1.3;
   const cx = center.x;
   const feet = center.y - lift + 6 * s;
   const bodyH = 24 * s;
@@ -665,7 +678,7 @@ export function drawRail(ctx, state) {
   for (const entry of order) {
     const u = entry;
     if (u.dead) continue;
-    if (y > r.y + r.h - 30) {
+    if (y > r.y + r.h - 104) {
       text(ctx, '…', r.x + 12, y + 8, { size: 12, color: PALETTE.faint });
       break;
     }
@@ -677,6 +690,20 @@ export function drawRail(ctx, state) {
     text(ctx, u.name, r.x + 30, y + 10, { size: 10.5, weight: active ? 800 : 600, color: active ? PALETTE.ink : PALETTE.muted });
     bar(ctx, r.x + 30, y + 15, r.w - 44, 3, u.hp / u.maxHp, hpColor(u.hp / u.maxHp));
     y += 32;
+  }
+
+  // The ember line and both sides' morale, pinned to the bottom of the rail.
+  const by = r.y + r.h - 86;
+  line(ctx, r.x + 12, by - 8, r.x + r.w - 12, by - 8, PALETTE.paperEdge, 1);
+  text(ctx, 'EMBER LINE', r.x + 12, by + 6, { size: 9, weight: 800, color: PALETTE.muted });
+  text(ctx, `COL ${(battle.fire?.col ?? 0) + 1}`, r.x + r.w - 12, by + 6, { size: 9, weight: 800, align: 'right', color: PALETTE.burn });
+  const morale = battle.morale ?? { player: MORALE.start, enemy: MORALE.start };
+  for (const [side, label] of [['player', 'YOU'], ['enemy', 'FOE']]) {
+    const m = Math.round(morale[side]);
+    const my = by + 22 + (side === 'enemy' ? 26 : 0);
+    text(ctx, label, r.x + 12, my + 9, { size: 9, weight: 800, color: PALETTE.muted });
+    bar(ctx, r.x + 40, my + 3, r.w - 68, 7, m / 100, m >= MORALE.high ? PALETTE.hp : m <= MORALE.shaken ? PALETTE.hpLow : PALETTE.hpMid);
+    text(ctx, String(m), r.x + r.w - 12, my + 10, { size: 9, weight: 800, align: 'right', color: PALETTE.ink });
   }
 }
 
@@ -764,6 +791,11 @@ export function drawPanel(ctx, state, ui) {
   }
   const target = battle.units.find((u) => u.id === preview.targetId);
   text(ctx, `→ ${target ? target.name : 'target'}`, x, y, { size: 12, weight: 800, color: PALETTE.muted });
+  if (preview.combo) {
+    const label = `COMBO · ${preview.combo.toUpperCase()}`;
+    const cw = measure(ctx, label, { size: 9, weight: 700 }) + 12;
+    chip(ctx, label, x + w - cw, y - 11, { fill: PALETTE.mark, color: '#fff', size: 9 });
+  }
   y += 34;
   const big = Math.round(preview.hit);
   text(ctx, `${big}%`, x, y + 18, { size: 30, weight: 800, family: FONT.title, color: hitColor(preview.hit) });
@@ -834,22 +866,53 @@ export function drawTelegraph(ctx, battle, board) {
   text(ctx, 'TELEGRAPH', x + 36, y + 14, { size: 9, weight: 800, color: PALETTE.bossLight });
   text(ctx, `${boss.name}: ${ability.name}`, x + 36, y + 28, { size: 13, weight: 800, color: '#fff' });
   text(ctx, target ? `→ ${target.name}` : '→ the party', x + w - 10, y + 28, { size: 11, weight: 700, align: 'right', color: PALETTE.goldLight });
+  // The ember line is part of every plan: say where it will be next round.
+  if (battle.fire && battle.fire.col > FIRE.minCol) {
+    const next = battle.fire.col - 1;
+    const onTile = battle.units.filter((u) => !u.dead && u.x === next);
+    const who = onTile.map((u) => u.name).join(', ');
+    const label = who ? `EMBER → COL ${next + 1}: ${who}` : `EMBER → COL ${next + 1}`;
+    text(ctx, label, x + w, y + 50, { size: 9.5, weight: 800, align: 'right', color: PALETTE.burn });
+  }
 }
 
-/** The footer: the real content counts, and where you are. */
+/** The latest battle event under the board: what the ember and the orders just did. */
+export function drawBattleLog(ctx, battle, board) {
+  const line = battle.log?.at(-1);
+  if (!line) return;
+  const w = 330;
+  const x = board.x + board.w / 2 - w / 2;
+  const y = board.y + board.h - 36;
+  rect(ctx, x, y, w, 22, 'rgba(251, 245, 232, 0.82)', 6);
+  text(ctx, line.length > 46 ? `${line.slice(0, 45)}…` : line, x + 10, y + 15, { size: 10.5, weight: 600, color: PALETTE.ink });
+}
+
+/** The footer: ten real content counts, and where you are. */
 export function drawFooter(ctx, state) {
   const r = LAYOUT.footer;
   rect(ctx, 0, r.y, VIEW.width, r.h, 'rgba(43, 37, 33, 0.92)');
-  const counts = state.counts ?? { classes: 14, skills: 56, maps: 24, bosses: 10 };
-  text(ctx, `${counts.classes} CLASSES · ${counts.skills} SKILLS · ${counts.maps} MAPS · ${counts.bosses} BOSSES`, 20, r.y + 26, {
-    size: 11,
+  const c = state.counts ?? { classes: 14, skills: 56, bossSkills: 36, telegraphOrders: 28, bosses: 10, maps: 24, kinds: 20, sharedSkills: 24, chapters: 10, warBands: 4 };
+  const counts = [
+    `${c.classes} CLASSES`,
+    `${c.skills} SKILLS`,
+    `${c.bossSkills} BOSS SKILLS`,
+    `${c.telegraphOrders} TELEGRAPH ORDERS`,
+    `${c.bosses} BOSSES`,
+    `${c.maps} MAPS`,
+    `${c.kinds} SKILL KINDS`,
+    `${c.sharedSkills} SHARED SKILLS`,
+    `${c.chapters} CHAPTERS`,
+    `${c.warBands} WAR BANDS`,
+  ].join(' · ');
+  text(ctx, counts, 20, r.y + 26, {
+    size: 10.5,
     weight: 800,
     color: PALETTE.goldLight,
   });
   const tip = state.tip ?? '1–4 orders · Enter choose · T end turn · Esc back · M menu';
   text(ctx, tip, 20, r.y + 46, { size: 10.5, color: 'rgba(251, 245, 232, 0.65)' });
   if (state.mission) {
-    const progress = `CHAPTER ${state.mission.chapter}/10 · MAP ${state.missionIndex + 1}/${counts.maps}`;
+    const progress = `CHAPTER ${state.mission.chapter}/10 · MAP ${state.missionIndex + 1}/${c.maps}`;
     text(ctx, progress, VIEW.width - 20, r.y + 26, { size: 11, weight: 800, align: 'right', color: PALETTE.goldLight });
   }
   if (state.seed !== undefined) {
@@ -888,6 +951,7 @@ export function drawBattleScreen(ctx, state, ui) {
   });
   drawTelegraph(ctx, state.battle, board);
   drawFloating(ctx, state.battle, board);
+  drawBattleLog(ctx, state.battle, board);
   drawPanel(ctx, state, ui);
   drawFooter(ctx, state);
   if (state.battle.phase === 'enemy') {
@@ -1098,7 +1162,7 @@ export function drawLedger(ctx, state) {
   text(ctx, `Chapter ${ledger.mission.chapter} · ${state.chapterNames?.[ledger.mission.chapter - 1] ?? ''}`, x + w / 2, y + 118, { size: 11, weight: 700, align: 'center', color: PALETTE.goldDeep });
 
   const rows = ledger.rows;
-  const rowH = 32;
+  const rowH = Math.min(32, Math.floor((h - 260) / Math.max(rows.length, 1)));
   let ry = y + 144;
   rows.forEach(([label, value], i) => {
     if (i % 2 === 0) rect(ctx, x + 40, ry - 18, w - 80, rowH - 4, 'rgba(240, 230, 209, 0.45)', 5);
@@ -1134,6 +1198,9 @@ export function drawHelp(ctx, state) {
     ['The board is read like a map.', 'Diamonds are tiles. Forests and ruins lower hit chance; hills raise it for the attacker. Water and walls cannot be crossed.'],
     ['HIT is not a guess.', 'The panel shows the exact number and every term that made it: base, cover, marks, flanks. DMG is the damage range, KILL the chance the target falls.'],
     ['The boss tells you first.', 'A boss telegraphs its next order above the board. Read it and step out of the way.'],
+    ['The ember line advances.', 'Every round the burning front sweeps one column toward the party. Stand on it and you take ember damage and catch fire, on either side.'],
+    ['Morale moves the odds.', 'Land hits and kills to raise your side\u2019s morale; misses and losses lower it. High morale adds to HIT, low morale takes it away.'],
+    ['Combos pay.', 'A marked or burning target takes +10 HIT and +4 damage from any order. A flanked shot never reads below 90.'],
     ['Terrain is drawn, not written.', 'Each tile is a terraced prism lifted by its own height, sorted back to front, and every unit is a drawn token with a weapon for its trade.'],
     ['14 classes, 56 skills.', 'Each class brings four skills to the battle. Draft any of them at the camp before a mission.'],
   ];
@@ -1145,6 +1212,6 @@ export function drawHelp(ctx, state) {
     ly += wrapText(ctx, body, x + 58, ly + 2, w - 120, 16, { size: 12, color: PALETTE.muted }) * 16;
     ly += 14;
   }
-  button(ctx, 'Back', x + w / 2 - 70, y + h - 60, 140, 38, { primary: true, hot: true });
+  button(ctx, 'Back', x + w / 2 - 70, y + h - 72, 140, 38, { primary: true, hot: true });
   drawFooter(ctx, state);
 }
