@@ -1,0 +1,8 @@
+# Build output and local tooling: the hand-in is game/, screenshots/, main.ts and its library.
+out/
+dev/
+node_modules/
+
+# Leftovers from setting up: the kit bundle, once unpacked.
+kit.tar.gz
+best-turn-based-tactics-game-*-kit/
